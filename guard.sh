@@ -14,6 +14,16 @@
 #               battery at or under 25 %; light with the lid closed, at Moderate, or on battery at or under 50 %.
 #   trip        on battery at or under BATTERY_FLOOR %; thermal pressure Trapping or Sleeping, or Heavy for 5 looks in a
 #               row; a `pmset -g therm` warning level or a CPU speed limit under 90. simmer turns off, the Mac sleeps.
+#   lid opens   simmer turns off by itself (a closed-to-open change): paused jobs resume, priority is restored, work
+#               runs as normal.
+#   auto        optional (`simmer auto on`, a second user flag). A closed lid sleeps the Mac at once, before any script
+#               can act, so simmer arms ahead of time: with the lid open and unfinished work (a transcript moved in the
+#               last ARM_MINUTES, default 10, or a build job running) it keeps sleep disabled. If the lid then closes, the
+#               Mac stays up and simmer turns on (mode auto); if the work goes quiet first, it disarms. A closed lid with
+#               no work while armed sleeps at once. It does not arm on low battery or Heavy heat, nor after a done or a
+#               trip until the lid opens or someone is at the keyboard.
+# Modes, one per look: off, armed (auto, lid open, work running), auto (turned on by a lid close), on (`simmer on`).
+# `simmer off` writes a third user flag, `off`, which ends an auto run too.
 # Ending always resumes what it paused and restores what it demoted. With no flag it undoes only a disablesleep it set
 # itself (a marker file), so one set by hand is left alone. It reads the user's flag as digits only and sources nothing
 # the user owns; its config is root-owned.
@@ -22,6 +32,7 @@
 #   bash guard.sh --dry-run [--flag on|off] [--battery N] [--source battery|ac] [--lid open|closed]
 #        [--pressure Nominal|Moderate|Heavy|Trapping|Sleeping] [--transcripts N] [--idle-minutes N] [--therm TEXT]
 #        [--job-names "NAMES"]   (hermetic: only these job names, and no Lima shells or VMs, so other work is ignored)
+#        [--auto on|off] [--recent N] [--sleep-disabled 0|1] [--off-request]
 #   --flag expired tests the expiry path. tests/dry-run.sh runs every path with assertions.
 set -u -o pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -30,7 +41,7 @@ state="/Library/Application Support/simmer"
 log="/Library/Logs/simmer.log"
 conf() { [ -f "$state/config" ] && sed -n "s/^$1=//p" "$state/config" | head -1; }
 
-dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs=""
+dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs="" o_auto="" o_recent="" o_dis="" o_offreq=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
@@ -43,6 +54,10 @@ while [ $# -gt 0 ]; do
     --idle-minutes) o_idle="$2"; shift ;;
     --therm) o_therm="$2"; shift ;;
     --job-names) o_jobs="$2"; shift ;;
+    --auto) o_auto="$2"; shift ;;
+    --recent) o_recent="$2"; shift ;;
+    --sleep-disabled) o_dis="$2"; shift ;;
+    --off-request) o_offreq=1 ;;
     *) echo "unknown option: $1" >&2; exit 64 ;;
   esac
   shift
@@ -57,7 +72,9 @@ quiet="$(num "$(conf QUIET_MINUTES)" 30)"
 heavy_looks=5
 job_names="$(conf JOBS)"; job_names="${job_names:-cargo rustc go xcodebuild swift-build make ninja}"
 case "$job_names" in *[!A-Za-z0-9._\ -]*) job_names="cargo rustc go xcodebuild" ;; esac
-flag="$home/Library/Application Support/simmer/on"
+arm_minutes="$(num "$(conf ARM_MINUTES)" 10)"
+userdir="$home/Library/Application Support/simmer"
+flag="$userdir/on" auto_flag="$userdir/auto" off_flag="$userdir/off"
 
 if [ "$dry" = 1 ]; then
   [ -n "$o_jobs" ] && job_names="$o_jobs"
@@ -90,7 +107,10 @@ if [ -n "$o_lid" ]; then lid="$o_lid"
 else lid="$(ioreg -r -k AppleClamshellState -d 1 | sed -n 's/.*"AppleClamshellState" = \([A-Za-z]*\).*/\1/p' | head -1)"
   case "$lid" in Yes) lid=closed ;; No) lid=open ;; *) lid=unknown ;; esac
 fi
-disabled="$(pmset -g | awk '/SleepDisabled/ {print $2}')"; disabled="${disabled:-0}"
+disabled="${o_dis:-$(pmset -g | awk '/SleepDisabled/ {print $2}')}"; disabled="${disabled:-0}"
+if [ -n "$o_auto" ]; then auto="$o_auto"; elif [ -e "$auto_flag" ]; then auto=on; else auto=off; fi
+offreq="$o_offreq"; [ "$dry" = 1 ] || { [ -e "$off_flag" ] && offreq=1; }
+recent="${o_recent:-$( { find "$home/.claude/projects" -name '*.jsonl' -mmin "-$arm_minutes"; find "$home/.codex/sessions" -name '*.jsonl' -mmin "-$arm_minutes"; } 2>/dev/null | wc -l | tr -d ' ')}"
 transcripts="${o_tr:-$( { find "$home/.claude/projects" -name '*.jsonl' -mmin "-$quiet"; find "$home/.codex/sessions" -name '*.jsonl' -mmin "-$quiet"; } 2>/dev/null | wc -l | tr -d ' ')}"
 idle_min="${o_idle:-$(( $(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}') / 60 ))}"
 
@@ -115,9 +135,52 @@ heavy=0; [ -f "$state/heavy" ] && heavy="$(tr -cd '0-9' <"$state/heavy")"; heavy
 case "$press" in Heavy) heavy=$((heavy + 1)) ;; *) heavy=0 ;; esac
 echo "$heavy" >"$state/heavy"
 
+# --- the mode for this look
+prev_lid="$(cat "$state/lid" 2>/dev/null)"; echo "$lid" >"$state/lid"
+if [ "$offreq" = 1 ]; then
+  say "simmer off asked"
+  act rm -f "$off_flag"
+  rm -f "$state/auto-on"; touch "$state/tripped"   # no auto start again until the lid opens or someone types
+  [ "$want" = on ] && act rm -f "$flag"
+  want=off
+fi
+if [ "$prev_lid" = closed ] && [ "$lid" = open ]; then
+  rm -f "$state/tripped"
+  if [ "$want" = on ] || [ -f "$state/auto-on" ]; then
+    say "lid opened: simmer off, work back to normal"
+    [ "$want" = on ] && act rm -f "$flag"
+    rm -f "$state/auto-on"; want=off
+  fi
+fi
+[ "$lid" = open ] && [ "$idle_min" -lt 2 ] && [ "$offreq" = 0 ] && rm -f "$state/tripped"
+
+work=$(( recent + njobs ))
+safe=1
+{ [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le "$battery_floor" ]; } && safe=0
+case "$press" in Heavy|Trapping|Sleeping) safe=0 ;; esac
+mode=off
+if [ "$want" = on ]; then mode=on
+elif [ -f "$state/auto-on" ]; then mode=auto
+elif [ "$auto" = on ] && [ ! -f "$state/tripped" ]; then
+  if [ "$lid" = closed ] && [ -f "$state/armed" ] && [ "$disabled" = 1 ]; then
+    if [ "$work" -gt 0 ]; then
+      touch "$state/auto-on"; mode=auto
+      say "lid closed with work running: simmer on (auto)"
+    else
+      say "lid closed, no work running: disarming, sleeping now"
+      rm -f "$state/armed" "$state/applied"
+      act pmset -a disablesleep 0
+      act pmset sleepnow
+      exit 0
+    fi
+  elif [ "$lid" = open ] && [ "$work" -gt 0 ] && [ "$safe" = 1 ]; then mode=armed
+  fi
+fi
+active=0; case "$mode" in on|auto) active=1 ;; esac
+
 # Local budget for heavy work, for agents deciding where a job runs (`simmer budget`): full, light or none.
 budget=full
-if [ "$want" = on ]; then
+if [ "$active" = 1 ]; then
   if [ "$press" = Heavy ] || [ "$press" = Trapping ] || [ "$press" = Sleeping ] \
      || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 25 ]; }; then budget=none
   elif [ "$lid" = closed ] || [ "$press" = Moderate ] || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 50 ]; }; then budget=light
@@ -125,7 +188,7 @@ if [ "$want" = on ]; then
 fi
 
 npaused=$(awk '{print $1}' "$state/paused" | sort -u | wc -l | tr -d ' ')
-now_line="simmer=$want budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid transcripts_${quiet}m=$transcripts jobs=$njobs paused=$npaused idle=${idle_min}m"
+now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
 echo "$(date '+%F %H:%M:%S %Z') $now_line" >"$state/last-check"
 
 # State files: paused holds "ROOT PID" per stopped process, demoted one pid per line.
@@ -137,27 +200,21 @@ resume_all() {
 end_simmer() {  # $1: why. Resume and restore, flag off, sleep back on, sleep now.
   say "$1; simmer off, sleep back on, sleeping now ($now_line)"
   resume_all
-  act rm -f "$flag"
-  act rm -f "$state/applied"
+  [ "$want" = on ] && act rm -f "$flag"
+  rm -f "$state/applied" "$state/auto-on" "$state/armed"; touch "$state/tripped"
   act pmset -a disablesleep 0
   act pmset sleepnow
   exit 0
 }
 
 # --- decide
-if [ "$want" = on ]; then
+if [ "$active" = 1 ]; then
   if [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le "$battery_floor" ]; then end_simmer "TRIP: battery ${pct}% (floor ${battery_floor}%)"
   elif [ "$press" = Trapping ] || [ "$press" = Sleeping ]; then end_simmer "TRIP: thermal pressure $press"
   elif [ "$heavy" -ge "$heavy_looks" ]; then end_simmer "TRIP: thermal pressure Heavy for $heavy looks"
   elif echo "$therm" | /usr/bin/grep -qiE 'warning level|CPU_Speed_Limit = ([0-9]|[1-8][0-9])( |$)'; then end_simmer "TRIP: pmset therm: $therm"
   elif [ "$transcripts" -eq 0 ] && [ "$njobs" -eq 0 ] && [ "$idle_min" -ge "$quiet" ]; then
     end_simmer "DONE: no transcript or job moved and no input for ${quiet}m"
-  fi
-
-  if [ "$disabled" != 1 ]; then
-    say "on: pmset -a disablesleep 1 ($now_line)"
-    act pmset -a disablesleep 1
-    [ "$dry" = 1 ] || touch "$state/applied"
   fi
 
   if [ "$lid" = closed ]; then
@@ -190,18 +247,25 @@ if [ "$want" = on ]; then
   fi
 fi
 
-case "$want" in
-  off|expired)
-    if [ -s "$state/paused" ] || [ -s "$state/demoted" ]; then say "$want: resuming paused jobs, restoring priority"; resume_all; fi
-    if [ -f "$state/applied" ] || [ "$dry" = 1 ]; then
-      if [ "$disabled" = 1 ]; then
-        say "$want: pmset -a disablesleep 0 ($now_line)"
-        act pmset -a disablesleep 0
-      fi
-      [ "$dry" = 1 ] || rm -f "$state/applied"
-    fi
-    if [ "$want" = expired ]; then say "flag expired; removing it"; act rm -f "$flag"; fi
-    ;;
-esac
+if [ "$active" = 0 ] && { [ -s "$state/paused" ] || [ -s "$state/demoted" ]; }; then
+  say "$mode: resuming paused jobs, restoring priority"; resume_all
+fi
+[ "$want" = expired ] && { say "flag expired; removing it"; act rm -f "$flag"; }
+
+# Sleep: disabled in modes on, auto and armed; otherwise undone, but only if simmer disabled it.
+if [ "$mode" = armed ]; then touch "$state/armed"; else rm -f "$state/armed"; fi
+if [ "$mode" != off ]; then
+  if [ "$disabled" != 1 ]; then
+    say "$mode: pmset -a disablesleep 1 ($now_line)"
+    act pmset -a disablesleep 1
+  fi
+  touch "$state/applied"
+elif [ -f "$state/applied" ]; then
+  if [ "$disabled" = 1 ]; then
+    say "off: pmset -a disablesleep 0 ($now_line)"
+    act pmset -a disablesleep 0
+  fi
+  rm -f "$state/applied"
+fi
 [ "$dry" = 1 ] && say "look done ($now_line)"
 exit 0

@@ -8,6 +8,7 @@ simmer on             # close the lid; agents keep working
 simmer status         # battery, heat, lid, jobs, the guard's last look
 simmer budget         # full, light or none: how much heavy work the Mac can take now
 simmer off
+simmer auto on        # optional: closing the lid with work running turns simmer on by itself
 ```
 
 ## Why another one
@@ -29,6 +30,13 @@ simmer keeps the work at a simmer instead: it **schedules** it.
   `pmset -g therm` warning, it resumes everything it paused, turns sleep back on and sleeps the Mac. The flag also
   expires (12 hours by default).
 
+- **Lid opens:** simmer turns itself off. Paused jobs resume, priority is restored, and work runs as normal.
+- **Auto (optional, `simmer auto on`):** a closed lid sleeps the Mac at once, before any script can act, so simmer
+  arms ahead of time. With the lid open and unfinished work (an agent transcript written in the last 10 minutes, or
+  a build running), it keeps sleep disabled. Close the lid and the Mac stays up, and simmer turns on. If the work
+  goes quiet first, it disarms, and a later lid close sleeps as usual. It never arms on low battery or in Heavy
+  heat. After a done or a trip it waits until the lid opens or someone types. `simmer off` ends an automatic run
+  too.
 - **Budget for agents:** `simmer budget` prints how much heavy work the Mac can take right now, with exit codes 0,
   1 and 2:
   - `full`: run it here. Always the answer while simmer is off.
@@ -68,6 +76,16 @@ its digits.
 - **Thermal pressure:** `powermetrics --samplers thermal`, readable only as root, which is why the guard is a
   LaunchDaemon.
 - **Lid state:** `AppleClamshellState`. **Idle:** `HIDIdleTime`.
+
+## Codex and phone remote control
+
+simmer watches Codex as well as Claude Code. The Codex app (inside ChatGPT.app) and the Codex CLI write every
+thread to `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, and a continuing thread appends to its original file, so a
+recent write means live work. Steering a session from a phone (Claude Code Remote Control, or Codex's remote access
+from the ChatGPT mobile app) runs the agent on the Mac and writes the same files. That counts as work, and keeps
+done-sleep and auto from sleeping a Mac you are still using. Both need the Mac awake and online, which is what
+simmer is for. Agents only follow the `simmer budget` routing if their own instructions say so: `CLAUDE.md` for
+Claude Code, `AGENTS.md` for Codex.
 
 ## Caveats
 

@@ -3,7 +3,8 @@
 #
 #   simmer on [hours] [quiet-minutes]   lid close no longer sleeps the Mac; ends after hours (default 12), or once
 #                                        all work has been quiet for quiet-minutes (default 30)
-#   simmer off                          back to normal sleep
+#   simmer off                          back to normal sleep (also ends an automatic run)
+#   simmer auto on|off                  on: with unfinished work, closing the lid turns simmer on by itself
 #   simmer status                       the check: simmer, sleep, battery, heat, lid, jobs, the guard's last look
 #   simmer budget                       one word for agents: full, light or none local room for heavy work
 #   sudo ./simmer install               once: the root guard, a LaunchDaemon, and this command in /usr/local/bin
@@ -52,23 +53,46 @@ case "${1:-status}" in
     ;;
   off)
     rm -f "$flag"
-    if wait_for 0; then echo "simmer OFF: the Mac sleeps on lid close again"
-    else echo "flag removed, but SleepDisabled is still 1 (set by hand?): sudo pmset -a disablesleep 0" >&2; exit 1; fi
+    if installed; then
+      mkdir -p "$flagdir"; touch "$flagdir/off"
+      for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$flagdir/off" ] || break; sleep 1; done
+    fi
+    mode="$(sed -n 's/.* simmer=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"
+    if [ "$mode" = armed ]; then
+      echo "simmer OFF. Auto is on and work is running, so sleep stays disabled until it goes quiet: closing the lid now turns simmer back on"
+    elif wait_for 0; then echo "simmer OFF: the Mac sleeps on lid close again"
+    else echo "simmer is off, but SleepDisabled is still 1 (set by hand?): sudo pmset -a disablesleep 0" >&2; exit 1; fi
+    ;;
+  auto)
+    case "${2:-status}" in
+      on) installed || { echo "simmer is not installed; run once: sudo $0 install" >&2; exit 1; }
+          mkdir -p "$flagdir"; touch "$flagdir/auto"
+          echo "auto ON: while work is running, closing the lid turns simmer on; opening it turns simmer off" ;;
+      off) rm -f "$flagdir/auto"; echo "auto OFF: only 'simmer on' turns it on" ;;
+      status) [ -e "$flagdir/auto" ] && echo "auto: on" || echo "auto: off" ;;
+      *) echo "usage: simmer auto on|off" >&2; exit 64 ;;
+    esac
     ;;
   budget)
     # One word for agents choosing where a heavy job runs: full (run it here), light (only light work here; heavy
     # work elsewhere or one at a time), none (no heavy work here). Exit 0, 1, 2. Off or not installed: full.
     b=full
-    if [ -e "$flag" ] && installed; then
-      b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-light}"
-    fi
+    installed && { b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-full}"; }
     echo "$b"; case "$b" in full) exit 0 ;; light) exit 1 ;; *) exit 2 ;; esac
     ;;
   status)
+    mode="$(sed -n 's/.* simmer=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"
     if [ -e "$flag" ]; then
       read -r exp q <"$flag"
       echo "simmer: ON${exp:+ until $(pt "$exp")}"
-    else echo "simmer: off"; fi
+    else
+      case "$mode" in
+        auto) echo "simmer: ON (auto: the lid closed with work running)" ;;
+        armed) echo "simmer: armed (auto: work is running, so closing the lid turns simmer on)" ;;
+        *) echo "simmer: off" ;;
+      esac
+    fi
+    echo "auto: $([ -e "$flagdir/auto" ] && echo on || echo off)  (simmer auto on|off)"
     echo "sleep disabled: $(sleep_disabled | grep . || echo 0)  (1 = a closed lid keeps the Mac awake)"
     pmset -g batt | sed -n '2s/^ *-InternalBattery-0 ([^)]*)[[:space:]]*/battery: /p' | sed 's/ present: true//'
     echo "power source: $(pmset -g batt | sed -n "1s/.*'\(.*\)'.*/\1/p")"
@@ -83,11 +107,12 @@ case "${1:-status}" in
     need_root install
     [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || { echo "run it through sudo from your own account" >&2; exit 1; }
     here="$(cd "$(dirname "$0")" && pwd)"
+    [ -f "$here/guard.sh" ] || { echo "run install from the repo checkout (where guard.sh is), not from $here" >&2; exit 1; }
     install -d -o root -g wheel -m 755 "$state"
     install -o root -g wheel -m 755 "$here/guard.sh" "$state/guard.sh"
     install -o root -g wheel -m 755 "$here/simmer" "$bin"
     if [ ! -f "$state/config" ]; then
-      printf 'USER=%s\nBATTERY_FLOOR=15\nQUIET_MINUTES=30\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
+      printf 'USER=%s\nBATTERY_FLOOR=15\nQUIET_MINUTES=30\nARM_MINUTES=10\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
     fi
     chown root:wheel "$state/config"; chmod 644 "$state/config"
     cat >"$plist" <<EOF
@@ -113,7 +138,7 @@ EOF
     ;;
   uninstall)
     need_root uninstall
-    rm -f "$flag"
+    rm -f "$flag" "$flagdir/auto" "$flagdir/off"
     launchctl bootout system "$plist" 2>/dev/null
     # The guard is gone, so resume and restore here anything it left paused or demoted.
     [ -f "$state/paused" ] && for p in $(awk '{print $2}' "$state/paused"); do kill -CONT "$p" 2>/dev/null; done
@@ -122,5 +147,5 @@ EOF
     pmset -a disablesleep 0
     echo "simmer removed; sleep back on (log kept at $log)"
     ;;
-  *) echo "usage: simmer on [hours] [quiet-minutes] | off | status | budget | install | uninstall" >&2; exit 64 ;;
+  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | status | budget | install | uninstall" >&2; exit 64 ;;
 esac

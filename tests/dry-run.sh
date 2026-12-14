@@ -54,6 +54,34 @@ reset; look --transcripts 0 --idle-minutes 40;       has "no transcript, no job,
 reset; look --transcripts 1 --idle-minutes 40;       hasnot "a transcript moved: not done" 'DONE'
 reset; look --transcripts 0 --idle-minutes 5;        hasnot "input 5 minutes ago: not done" 'DONE'
 
+echo "# auto: arm with work and the lid open, turn on when the lid closes"
+A0="--flag off --auto on"
+reset; look $A0 --recent 2;                          has "work running, lid open: armed" 'armed: pmset -a disablesleep 1'
+reset; look --flag off --auto off --recent 2;       hasnot "auto off: never arms" 'disablesleep 1'
+reset; look $A0 --recent 0;                          hasnot "no work: not armed" 'disablesleep 1'
+reset; look $A0 --recent 2 --battery 10;             hasnot "battery 10%: not armed" 'disablesleep 1'
+reset; look $A0 --recent 2 --pressure Heavy;         hasnot "Heavy: not armed" 'disablesleep 1'
+reset; look $A0 --recent 2; look $A0 --recent 2 --lid closed --sleep-disabled 1
+has "armed, lid closes with work: simmer on (auto)" 'simmer on \(auto\)'; has "  and schedules" 'would: pmset displaysleepnow'; has "  budget light" 'budget=light'
+look $A0 --recent 2 --lid closed --sleep-disabled 1; has "auto stays on while closed" 'simmer=auto'
+look $A0 --recent 2 --lid open --sleep-disabled 1;   has "lid opens: auto run ends" 'lid opened: simmer off'; hasnot "  and no flag to remove" 'rm -f .*simmer/on'
+reset; look $A0 --recent 2; look $A0 --recent 0 --lid closed --sleep-disabled 1
+has "armed, lid closes with no work: sleeps at once" 'no work running: disarming'; has "  sleepnow" 'would: pmset sleepnow'
+reset; look $A0 --recent 2; look $A0 --recent 0 --lid open --sleep-disabled 1
+has "armed, work goes quiet, lid open: disarms" 'off: pmset -a disablesleep 0'
+reset; look $A0 --recent 2; look $A0 --recent 2 --lid closed --sleep-disabled 1
+look $A0 --recent 2 --lid closed --sleep-disabled 1 --off-request
+has "simmer off ends an auto run" 'simmer off asked'; has "  and sleep comes back" 'off: pmset -a disablesleep 0'
+look $A0 --recent 2 --lid closed --sleep-disabled 1; hasnot "  and it does not restart while closed" 'simmer on \(auto\)'
+reset; look $A0 --recent 2; look $A0 --recent 2 --lid closed --sleep-disabled 1
+look $A0 --recent 0 --transcripts 0 --idle-minutes 40 --lid closed --sleep-disabled 1; has "auto run, all work done: sleeps" 'DONE'
+look $A0 --recent 2 --lid closed --sleep-disabled 1 --idle-minutes 40; hasnot "  after done, no auto restart while closed" 'simmer on \(auto\)'
+look $A0 --recent 2 --lid open --idle-minutes 0;     has "  lid open and someone typing: arms again" 'armed: pmset -a disablesleep 1'
+
+echo "# lid opens: a manual run ends"
+reset; look --lid closed; look --lid open;           has "on, lid closed then open: off" 'lid opened: simmer off'; has "  and the flag is removed" 'would: rm -f .*simmer/on'
+reset; look --lid open; look --lid open;             hasnot "on with the lid open all along: stays on" 'lid opened'
+
 "$work/a/lwtestjob" 600 & A=$!; sleep 1.2
 "$work/b/lwtestjob" & B=$!; sleep 1.2
 "$work/a/lwtestjob" 600 & C=$!; sleep 0.5
@@ -76,9 +104,12 @@ look --pressure Heavy;                               hasnot "Heavy again: nothin
 look --pressure Moderate;                            has "Moderate: B resumes first" "resuming job $B"; hasnot "  and C waits" "kill -CONT $C\$"
 look --pressure Moderate;                            has "Moderate: then C" "resuming job $C"
 look --pressure Moderate;                            hasnot "Moderate: nothing left to resume" 'resuming'
-look --pressure Unknown --lid closed >/dev/null
+reset
 look --pressure Heavy; look --battery 12;            has "trip with jobs paused: resumes them first" "would: kill -CONT $C\$"; has "  then sleeps" 'pmset sleepnow'
 reset; look --pressure Heavy; look --flag off;       has "simmer off with jobs paused: resumes them" "would: kill -CONT $B\$"
+
+reset; look --pressure Heavy --lid closed; look --lid open
+has "paused jobs, lid opens: resumed" "would: kill -CONT $C\$"; has "  priority restored" "would: taskpolicy -B -p $A\$"; has "  simmer off" 'lid opened'
 
 echo "# $pass passed, $fail failed"
 [ "$fail" = 0 ]
