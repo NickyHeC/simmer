@@ -27,8 +27,8 @@ flagdir="${target_home:-$HOME}/Library/Application Support/simmer"
 flag="$flagdir/on"
 
 sleep_disabled() { pmset -g | awk '/SleepDisabled/ {print $2}'; }
-wait_for() {  # up to 10 s for SleepDisabled to read $1 (absent counts as 0)
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+wait_for() {  # up to 15 s (launchd runs the guard at most once per 10 s) for SleepDisabled to read $1 (absent counts as 0)
+  for _ in $(seq 15); do
     [ "$(sleep_disabled)" = "$1" ] && return 0
     [ "$1" = 0 ] && [ -z "$(sleep_disabled)" ] && return 0
     sleep 1
@@ -55,7 +55,7 @@ case "${1:-status}" in
     rm -f "$flag"
     if installed; then
       mkdir -p "$flagdir"; touch "$flagdir/off"
-      for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$flagdir/off" ] || break; sleep 1; done
+      for _ in $(seq 15); do [ -e "$flagdir/off" ] || break; sleep 1; done
     fi
     mode="$(sed -n 's/.* simmer=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"
     if [ "$mode" = armed ]; then
