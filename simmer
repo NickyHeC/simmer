@@ -1,0 +1,126 @@
+#!/bin/bash
+# simmer: keep a MacBook's agents and builds running with the lid closed, cool and on a leash.
+#
+#   simmer on [hours] [quiet-minutes]   lid close no longer sleeps the Mac; ends after hours (default 12), or once
+#                                        all work has been quiet for quiet-minutes (default 30)
+#   simmer off                          back to normal sleep
+#   simmer status                       the check: simmer, sleep, battery, heat, lid, jobs, the guard's last look
+#   simmer budget                       one word for agents: full, light or none local room for heavy work
+#   sudo ./simmer install               once: the root guard, a LaunchDaemon, and this command in /usr/local/bin
+#   sudo simmer uninstall               removes all of it and turns sleep back on
+#
+# on/off/status need no password: they write or remove a flag file that the guard (guard.sh, run as root by launchd
+# every 60 s and on every change of the flag) applies within a second or two.
+set -u -o pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+state="/Library/Application Support/simmer"
+label="simmer.guard"
+plist="/Library/LaunchDaemons/$label.plist"
+log="/Library/Logs/simmer.log"
+bin="/usr/local/bin/simmer"
+
+target_user="${SUDO_USER:-$(id -un)}"
+target_home="$(dscl . -read "/Users/$target_user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+flagdir="${target_home:-$HOME}/Library/Application Support/simmer"
+flag="$flagdir/on"
+
+sleep_disabled() { pmset -g | awk '/SleepDisabled/ {print $2}'; }
+wait_for() {  # up to 10 s for SleepDisabled to read $1 (absent counts as 0)
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(sleep_disabled)" = "$1" ] && return 0
+    [ "$1" = 0 ] && [ -z "$(sleep_disabled)" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+installed() { [ -f "$plist" ] && [ -x "$state/guard.sh" ]; }
+need_root() { [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 $1" >&2; exit 1; }; }
+pt() { date -r "$1" '+%a %H:%M %Z'; }
+
+case "${1:-status}" in
+  on)
+    installed || { echo "simmer is not installed; run once: sudo $0 install" >&2; exit 1; }
+    hours="${2:-12}" quiet="${3:-0}"
+    case "$hours$quiet" in *[!0-9]*) echo "usage: simmer on [hours] [quiet-minutes]" >&2; exit 64 ;; esac
+    mkdir -p "$flagdir"
+    until=$(( $(date +%s) + hours * 3600 ))
+    echo "$until $quiet" >"$flag"
+    if wait_for 1; then
+      echo "simmer ON until $(pt "$until"), or once all work is quiet for ${quiet/#0/the default 30} minutes: the lid can close"
+    else echo "flag written, but sleep is not disabled yet: see $log" >&2; exit 1; fi
+    ;;
+  off)
+    rm -f "$flag"
+    if wait_for 0; then echo "simmer OFF: the Mac sleeps on lid close again"
+    else echo "flag removed, but SleepDisabled is still 1 (set by hand?): sudo pmset -a disablesleep 0" >&2; exit 1; fi
+    ;;
+  budget)
+    # One word for agents choosing where a heavy job runs: full (run it here), light (only light work here; heavy
+    # work elsewhere or one at a time), none (no heavy work here). Exit 0, 1, 2. Off or not installed: full.
+    b=full
+    if [ -e "$flag" ] && installed; then
+      b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-light}"
+    fi
+    echo "$b"; case "$b" in full) exit 0 ;; light) exit 1 ;; *) exit 2 ;; esac
+    ;;
+  status)
+    if [ -e "$flag" ]; then
+      read -r exp q <"$flag"
+      echo "simmer: ON${exp:+ until $(pt "$exp")}"
+    else echo "simmer: off"; fi
+    echo "sleep disabled: $(sleep_disabled | grep . || echo 0)  (1 = a closed lid keeps the Mac awake)"
+    pmset -g batt | sed -n '2s/^ *-InternalBattery-0 ([^)]*)[[:space:]]*/battery: /p' | sed 's/ present: true//'
+    echo "power source: $(pmset -g batt | sed -n "1s/.*'\(.*\)'.*/\1/p")"
+    echo "pmset therm: $(pmset -g therm | /usr/bin/grep -v '^ *$' | sed 's/^Note: //' | tr '\n' ';' | sed 's/;$//')"
+    echo "lid closed: $(ioreg -r -k AppleClamshellState -d 1 | sed -n 's/.*"AppleClamshellState" = \([A-Za-z]*\).*/\1/p' | head -1)"
+    if installed; then
+      echo "guard's last look: $(cat "$state/last-check" 2>/dev/null || echo none yet)"
+      echo "log, last 3:"; tail -3 "$log" 2>/dev/null | sed 's/^/  /'
+    else echo "guard: NOT installed (sudo $0 install)"; fi
+    ;;
+  install)
+    need_root install
+    [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || { echo "run it through sudo from your own account" >&2; exit 1; }
+    here="$(cd "$(dirname "$0")" && pwd)"
+    install -d -o root -g wheel -m 755 "$state"
+    install -o root -g wheel -m 755 "$here/guard.sh" "$state/guard.sh"
+    install -o root -g wheel -m 755 "$here/simmer" "$bin"
+    if [ ! -f "$state/config" ]; then
+      printf 'USER=%s\nBATTERY_FLOOR=15\nQUIET_MINUTES=30\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
+    fi
+    chown root:wheel "$state/config"; chmod 644 "$state/config"
+    cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>$label</string>
+	<key>ProgramArguments</key>
+	<array><string>/bin/bash</string><string>$state/guard.sh</string></array>
+	<key>StartInterval</key><integer>60</integer>
+	<key>WatchPaths</key><array><string>$flagdir</string></array>
+	<key>RunAtLoad</key><true/>
+	<key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+EOF
+    chown root:wheel "$plist"; chmod 644 "$plist"
+    touch "$log"; chmod 644 "$log"
+    sudo -u "$SUDO_USER" mkdir -p "$flagdir"
+    launchctl bootout system "$plist" 2>/dev/null
+    launchctl bootstrap system "$plist" && echo "installed: $bin, guard $label (config: $state/config); simmer is $([ -e "$flag" ] && echo on || echo off)"
+    ;;
+  uninstall)
+    need_root uninstall
+    rm -f "$flag"
+    launchctl bootout system "$plist" 2>/dev/null
+    # The guard is gone, so resume and restore here anything it left paused or demoted.
+    [ -f "$state/paused" ] && for p in $(awk '{print $2}' "$state/paused"); do kill -CONT "$p" 2>/dev/null; done
+    [ -f "$state/demoted" ] && for p in $(cat "$state/demoted"); do taskpolicy -B -p "$p" 2>/dev/null; done
+    rm -f "$plist" "$bin"; rm -rf "$state"
+    pmset -a disablesleep 0
+    echo "simmer removed; sleep back on (log kept at $log)"
+    ;;
+  *) echo "usage: simmer on [hours] [quiet-minutes] | off | status | budget | install | uninstall" >&2; exit 64 ;;
+esac

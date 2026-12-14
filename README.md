@@ -1,0 +1,86 @@
+# simmer
+
+Keep a MacBook's coding agents and builds running with the lid closed, cool enough to sit in a bag, and asleep
+again once the work is done.
+
+```bash
+simmer on             # close the lid; agents keep working
+simmer status         # battery, heat, lid, jobs, the guard's last look
+simmer budget         # full, light or none: how much heavy work the Mac can take now
+simmer off
+```
+
+## Why another one
+
+Keeping a closed MacBook awake is solved: every tool wraps `pmset -a disablesleep 1`, and several add battery and
+heat cut-offs ([Illyism/awake](https://github.com/Illyism/awake)), or release the Mac once agent turns end
+([agentawake](https://github.com/meshulga/agentawake), [Adrafinil](https://github.com/kageroumado/adrafinil)).
+When it gets hot, all of them do the same thing: they stop the work.
+
+simmer keeps the work at a simmer instead: it **schedules** it.
+
+- **Lid closed:** build jobs and VM processes run at background priority (`taskpolicy -b`). On Apple Silicon that
+  means the efficiency cores and throttled I/O, so a fanless MacBook Air in a bag runs cooler from the start.
+- **Hot (thermal pressure Heavy):** the oldest build job keeps running and every newer one is paused (SIGSTOP on its
+  whole process tree). As pressure drops, paused jobs resume one per minute, oldest first. VMs are never paused.
+- **Done:** once no agent transcript (Claude Code, Codex) and no build job has moved for 30 minutes, and nobody has
+  touched the keyboard, simmer turns itself off and the Mac sleeps.
+- **Limits:** on battery at or under 15 %, thermal pressure Trapping or Sleeping (or Heavy for 5 minutes), or a
+  `pmset -g therm` warning, it resumes everything it paused, turns sleep back on and sleeps the Mac. The flag also
+  expires (12 hours by default).
+
+- **Budget for agents:** `simmer budget` prints how much heavy work the Mac can take right now, with exit codes 0,
+  1 and 2:
+  - `full`: run it here. Always the answer while simmer is off.
+  - `light`: the lid is closed, pressure is Moderate, or the battery is at or under 50 %.
+  - `none`: pressure is Heavy or worse, or the battery is at or under 25 %.
+
+  An agent checks the budget before a build or a test run and sends the job to a cloud machine instead, or holds
+  it. Work on the road is slower, but the urgent things still get done.
+
+`on`, `off`, `status` and `budget` need no password, so an agent session steered from a phone can run them.
+
+## Install
+
+```bash
+git clone <this repo> && cd simmer
+sudo ./simmer install
+```
+
+This installs:
+
+- `/usr/local/bin/simmer`;
+- the root-owned guard `/Library/Application Support/simmer/guard.sh`, with its config `config` beside it
+  (`USER`, `BATTERY_FLOOR`, `QUIET_MINUTES`, `JOBS`);
+- the LaunchDaemon `simmer.guard`, which runs the guard every 60 seconds and whenever the flag changes.
+
+The guard logs to `/Library/Logs/simmer.log`. To remove all of it and turn sleep back on, run
+`sudo simmer uninstall`. After editing `guard.sh`, run `install` again: the installed copy is the one that runs.
+
+`simmer on [hours] [quiet-minutes]` writes a flag in `~/Library/Application Support/simmer/`. The guard reads only
+its digits.
+
+## How "done" and "jobs" are measured
+
+- **Work moving:** `*.jsonl` files under `~/.claude/projects` or `~/.codex/sessions` written within the quiet
+  window, and any job process or `limactl shell` command running.
+- **Build job:** a process named in `JOBS` whose parent is not one; its children belong to it.
+- **Thermal pressure:** `powermetrics --samplers thermal`, readable only as root, which is why the guard is a
+  LaunchDaemon.
+- **Lid state:** `AppleClamshellState`. **Idle:** `HIDIdleTime`.
+
+## Caveats
+
+- A paused job's clock keeps running. A build started in the foreground by a tool with its own timeout can be
+  killed by that timeout while paused.
+- With the lid closed in a bag the Mac is still a closed box: the scheduler slows the heat, and the trips stop it.
+- The hotspot or Wi-Fi is the Mac's own internet: if it drops, agents on the Mac lose the model API until it is back.
+
+## Tests
+
+```bash
+bash tests/dry-run.sh
+```
+
+Every guard path (trips, done, lid-closed priority, pause and resume order, the expiry) runs as a dry run against
+dummy jobs. Nothing on the Mac changes: actions print instead of running, and state stays in a scratch directory.

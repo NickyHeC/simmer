@@ -1,0 +1,207 @@
+#!/bin/bash
+# simmer guard: one look. launchd runs it as root every 60 seconds and whenever the travel flag changes.
+#
+# While the user's flag is set and unexpired it keeps `pmset -a disablesleep 1`, so a closed lid does not sleep the
+# Mac, and it schedules the heavy work so a closed MacBook in a bag stays cool:
+#   lid closed  build jobs and VM processes run at background priority (`taskpolicy -b`: efficiency cores, throttled
+#               I/O); back to normal when the lid opens.
+#   hot         at thermal pressure Heavy every build job but the oldest is paused (SIGSTOP on its process tree);
+#               once pressure is Moderate or lower one paused job resumes per look, oldest first. VMs are never paused.
+#   done        no agent transcript and no build job has moved for QUIET minutes, and no keyboard or trackpad input for
+#               as long: the work is finished, so simmer turns off and the Mac sleeps.
+#   budget      every look records the local budget for heavy work, full, light or none (`simmer budget`), so
+#               agents can send a job elsewhere instead of heating the Mac: none at thermal pressure Heavy or worse or on
+#               battery at or under 25 %; light with the lid closed, at Moderate, or on battery at or under 50 %.
+#   trip        on battery at or under BATTERY_FLOOR %; thermal pressure Trapping or Sleeping, or Heavy for 5 looks in a
+#               row; a `pmset -g therm` warning level or a CPU speed limit under 90. simmer turns off, the Mac sleeps.
+# Ending always resumes what it paused and restores what it demoted. With no flag it undoes only a disablesleep it set
+# itself (a marker file), so one set by hand is left alone. It reads the user's flag as digits only and sources nothing
+# the user owns; its config is root-owned.
+#
+# Test as any user, changing nothing (state goes to a scratch dir, every action is printed instead of run):
+#   bash guard.sh --dry-run [--flag on|off] [--battery N] [--source battery|ac] [--lid open|closed]
+#        [--pressure Nominal|Moderate|Heavy|Trapping|Sleeping] [--transcripts N] [--idle-minutes N] [--therm TEXT]
+#        [--job-names "NAMES"]   (hermetic: only these job names, and no Lima shells or VMs, so other work is ignored)
+#   --flag expired tests the expiry path. tests/dry-run.sh runs every path with assertions.
+set -u -o pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+state="/Library/Application Support/simmer"
+log="/Library/Logs/simmer.log"
+conf() { [ -f "$state/config" ] && sed -n "s/^$1=//p" "$state/config" | head -1; }
+
+dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --flag) o_flag="$2"; shift ;;
+    --battery) o_batt="$2"; shift ;;
+    --source) o_src="$2"; shift ;;
+    --pressure) o_press="$2"; shift ;;
+    --lid) o_lid="$2"; shift ;;
+    --transcripts) o_tr="$2"; shift ;;
+    --idle-minutes) o_idle="$2"; shift ;;
+    --therm) o_therm="$2"; shift ;;
+    --job-names) o_jobs="$2"; shift ;;
+    *) echo "unknown option: $1" >&2; exit 64 ;;
+  esac
+  shift
+done
+
+user="$(conf USER)"; [ "$dry" = 1 ] && user="${user:-$(id -un)}"
+case "$user" in ''|*[!A-Za-z0-9._-]*) echo "simmer: no valid USER in $state/config" >&2; exit 1 ;; esac
+home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"; home="${home:-/Users/$user}"
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+battery_floor="$(num "$(conf BATTERY_FLOOR)" 15)"
+quiet="$(num "$(conf QUIET_MINUTES)" 30)"
+heavy_looks=5
+job_names="$(conf JOBS)"; job_names="${job_names:-cargo rustc go xcodebuild swift-build make ninja}"
+case "$job_names" in *[!A-Za-z0-9._\ -]*) job_names="cargo rustc go xcodebuild" ;; esac
+flag="$home/Library/Application Support/simmer/on"
+
+if [ "$dry" = 1 ]; then
+  [ -n "$o_jobs" ] && job_names="$o_jobs"
+  state="${TMPDIR:-/tmp}/simmer-dry"; mkdir -p "$state"; log="/dev/stdout"
+fi
+touch "$state/paused" "$state/demoted"
+
+say() { echo "$(date '+%F %H:%M:%S %Z') $*" >>"$log"; }
+act() { if [ "$dry" = 1 ]; then say "dry run, would: $*"; else "$@" >/dev/null 2>&1; fi; }
+
+# --- what the Mac says now
+if [ -n "$o_flag" ]; then want="$o_flag"; elif [ -e "$flag" ]; then want=on; else want=off; fi
+if [ "$want" = on ] && [ -z "$o_flag" ]; then
+  read -r expiry q <<<"$(head -c 40 "$flag" 2>/dev/null | tr -cd '0-9 \n' | head -1)"
+  q="$(num "${q:-}" 0)"; [ "$q" -gt 0 ] && quiet="$q"
+  expiry="$(num "${expiry:-}" 0)"; [ "$expiry" -gt 0 ] && [ "$(date +%s)" -ge "$expiry" ] && want=expired
+fi
+batt="$(pmset -g batt)"
+pct="${o_batt:-$(echo "$batt" | /usr/bin/grep -Eo '[0-9]+%' | head -1 | tr -d '%')}"
+if [ -n "$o_src" ]; then src="$o_src"; elif echo "$batt" | /usr/bin/grep -q "'Battery Power'"; then src=battery; else src=ac; fi
+if [ "$o_therm" != - ]; then therm="$o_therm"; else
+therm="$(pmset -g therm 2>/dev/null | /usr/bin/grep -v '^Note: No ' | /usr/bin/grep -v '^ *$' | tr -s ' \n' ' ')"; fi
+press=""
+if [ -n "$o_press" ]; then press="$o_press"
+elif [ "$(id -u)" = 0 ]; then
+  press="$(powermetrics --samplers thermal -n 1 -i 200 2>/dev/null | sed -n 's/.*pressure level: *\([A-Za-z]*\).*/\1/p' | head -1)"
+fi
+press="${press:-unknown}"
+if [ -n "$o_lid" ]; then lid="$o_lid"
+else lid="$(ioreg -r -k AppleClamshellState -d 1 | sed -n 's/.*"AppleClamshellState" = \([A-Za-z]*\).*/\1/p' | head -1)"
+  case "$lid" in Yes) lid=closed ;; No) lid=open ;; *) lid=unknown ;; esac
+fi
+disabled="$(pmset -g | awk '/SleepDisabled/ {print $2}')"; disabled="${disabled:-0}"
+transcripts="${o_tr:-$( { find "$home/.claude/projects" -name '*.jsonl' -mmin "-$quiet"; find "$home/.codex/sessions" -name '*.jsonl' -mmin "-$quiet"; } 2>/dev/null | wc -l | tr -d ' ')}"
+idle_min="${o_idle:-$(( $(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}') / 60 ))}"
+
+# Build jobs: each job-named process whose parent is not job-named is one job, oldest first.
+is_job() { case " $job_names " in *" $1 "*) return 0 ;; esac; return 1; }
+secs() { awk -F'[-:]' '{n=NF; s=$n+60*$(n-1); if (n>2) s+=3600*$(n-2); if (n>3) s+=86400*$(n-3); print s}'; }
+jobs=""
+for n in $job_names; do
+  for p in $(pgrep -u "$user" -x "$n"); do
+    pp="$(ps -o ppid= -p "$p" | tr -d ' ')"
+    is_job "$(ps -o comm= -p "${pp:-1}" 2>/dev/null | sed 's#.*/##')" || jobs="$jobs $p"
+  done
+done
+jobs="$(for p in $jobs; do echo "$(ps -o etime= -p "$p" | tr -d ' ' | secs) $p"; done | sort -rn | awk '{print $2}' | tr '\n' ' ')"
+shells="$(pgrep -u "$user" -f '^limactl shell' | tr '\n' ' ')"
+vms="$(pgrep -u "$user" -f 'com.apple.Virtualization.VirtualMachine|qemu-system' | tr '\n' ' ')"
+[ -n "$o_jobs" ] && shells="" vms=""
+njobs=$(( $(echo $jobs | wc -w) + $(echo $shells | wc -w) ))
+tree() { local p="$1"; echo "$p"; for c in $(pgrep -P "$p"); do tree "$c"; done; }
+
+heavy=0; [ -f "$state/heavy" ] && heavy="$(tr -cd '0-9' <"$state/heavy")"; heavy="${heavy:-0}"
+case "$press" in Heavy) heavy=$((heavy + 1)) ;; *) heavy=0 ;; esac
+echo "$heavy" >"$state/heavy"
+
+# Local budget for heavy work, for agents deciding where a job runs (`simmer budget`): full, light or none.
+budget=full
+if [ "$want" = on ]; then
+  if [ "$press" = Heavy ] || [ "$press" = Trapping ] || [ "$press" = Sleeping ] \
+     || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 25 ]; }; then budget=none
+  elif [ "$lid" = closed ] || [ "$press" = Moderate ] || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 50 ]; }; then budget=light
+  fi
+fi
+
+npaused=$(awk '{print $1}' "$state/paused" | sort -u | wc -l | tr -d ' ')
+now_line="simmer=$want budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid transcripts_${quiet}m=$transcripts jobs=$njobs paused=$npaused idle=${idle_min}m"
+echo "$(date '+%F %H:%M:%S %Z') $now_line" >"$state/last-check"
+
+# State files: paused holds "ROOT PID" per stopped process, demoted one pid per line.
+resume_all() {
+  for p in $(awk '{print $2}' "$state/paused"); do act kill -CONT "$p"; done
+  for p in $(cat "$state/demoted"); do act taskpolicy -B -p "$p"; done
+  : >"$state/paused"; : >"$state/demoted"
+}
+end_simmer() {  # $1: why. Resume and restore, flag off, sleep back on, sleep now.
+  say "$1; simmer off, sleep back on, sleeping now ($now_line)"
+  resume_all
+  act rm -f "$flag"
+  act rm -f "$state/applied"
+  act pmset -a disablesleep 0
+  act pmset sleepnow
+  exit 0
+}
+
+# --- decide
+if [ "$want" = on ]; then
+  if [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le "$battery_floor" ]; then end_simmer "TRIP: battery ${pct}% (floor ${battery_floor}%)"
+  elif [ "$press" = Trapping ] || [ "$press" = Sleeping ]; then end_simmer "TRIP: thermal pressure $press"
+  elif [ "$heavy" -ge "$heavy_looks" ]; then end_simmer "TRIP: thermal pressure Heavy for $heavy looks"
+  elif echo "$therm" | /usr/bin/grep -qiE 'warning level|CPU_Speed_Limit = ([0-9]|[1-8][0-9])( |$)'; then end_simmer "TRIP: pmset therm: $therm"
+  elif [ "$transcripts" -eq 0 ] && [ "$njobs" -eq 0 ] && [ "$idle_min" -ge "$quiet" ]; then
+    end_simmer "DONE: no transcript or job moved and no input for ${quiet}m"
+  fi
+
+  if [ "$disabled" != 1 ]; then
+    say "on: pmset -a disablesleep 1 ($now_line)"
+    act pmset -a disablesleep 1
+    [ "$dry" = 1 ] || touch "$state/applied"
+  fi
+
+  if [ "$lid" = closed ]; then
+    act pmset displaysleepnow   # some reports have the panel lit under the lid
+    for j in $jobs $vms; do
+      for p in $(tree "$j"); do
+        /usr/bin/grep -qx "$p" "$state/demoted" && continue
+        act taskpolicy -b -p "$p"; echo "$p" >>"$state/demoted"
+      done
+    done
+  elif [ -s "$state/demoted" ]; then
+    say "lid open: build and VM processes back to normal priority"
+    for p in $(cat "$state/demoted"); do act taskpolicy -B -p "$p"; done
+    : >"$state/demoted"
+  fi
+
+  if [ "$press" = Heavy ]; then
+    first=1
+    for j in $jobs; do
+      [ "$first" = 1 ] && { first=0; continue; }
+      awk -v r="$j" '$1 == r {f=1} END {exit !f}' "$state/paused" && continue
+      say "hot (Heavy): pausing job $j ($(ps -o comm= -p "$j" | sed 's#.*/##')) until it cools; the oldest keeps running"
+      for p in $(tree "$j"); do act kill -STOP "$p"; echo "$j $p" >>"$state/paused"; done
+    done
+  elif [ "$press" != unknown ] && [ -s "$state/paused" ]; then
+    j="$(awk 'NR == 1 {print $1}' "$state/paused")"
+    say "cooled ($press): resuming job $j"
+    for p in $(awk -v r="$j" '$1 == r {print $2}' "$state/paused") $(tree "$j"); do act kill -CONT "$p"; done
+    awk -v r="$j" '$1 != r' "$state/paused" >"$state/paused.new"; mv "$state/paused.new" "$state/paused"
+  fi
+fi
+
+case "$want" in
+  off|expired)
+    if [ -s "$state/paused" ] || [ -s "$state/demoted" ]; then say "$want: resuming paused jobs, restoring priority"; resume_all; fi
+    if [ -f "$state/applied" ] || [ "$dry" = 1 ]; then
+      if [ "$disabled" = 1 ]; then
+        say "$want: pmset -a disablesleep 0 ($now_line)"
+        act pmset -a disablesleep 0
+      fi
+      [ "$dry" = 1 ] || rm -f "$state/applied"
+    fi
+    if [ "$want" = expired ]; then say "flag expired; removing it"; act rm -f "$flag"; fi
+    ;;
+esac
+[ "$dry" = 1 ] && say "look done ($now_line)"
+exit 0
