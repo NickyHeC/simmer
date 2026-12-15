@@ -117,7 +117,8 @@ Keeps working:
 | Network, `git push`, the GitHub API with a token from the keychain | checked |
 | Compiling and builds, at background priority (slower; see the budget) | checked |
 | The Claude app's built-in browser: loading pages, reading them, screenshots | checked |
-| Steering sessions from a phone (Claude Code Remote Control, Codex from the ChatGPT app) | expected: the agent runs on the Mac and only needs it awake and online |
+| Steering sessions from a phone with Claude Code Remote Control | checked |
+| Steering sessions from Codex in the ChatGPT app | expected: the agent runs on the Mac and only needs it awake and online |
 | Claude Code's own permission prompts, answered from the phone | expected: Remote Control shows them |
 | VMs (Lima, smolvm) and cloud jobs | expected: VMs keep running at background priority; cloud jobs need only the network |
 
