@@ -7,12 +7,20 @@
 #   simmer auto on|off                  on: with unfinished work, closing the lid turns simmer on by itself
 #   simmer status                       the check: simmer, sleep, battery, heat, lid, jobs, the guard's last look
 #   simmer budget                       one word for agents: full, light or none local room for heavy work
-#   sudo ./simmer install               once: the root guard, a LaunchDaemon, and this command in /usr/local/bin
+#   simmer version                      this version, and whether the installed guard matches it
+#   sudo ./simmer install               once, and after each upgrade: the root guard and its LaunchDaemon (from a
+#                                        checkout it also puts this command in /usr/local/bin; Homebrew has its own)
 #   sudo simmer uninstall               removes all of it and turns sleep back on
+#
+# The guard runs as root, so install copies it into root-owned paths; it never runs from the checkout or from
+# Homebrew's prefix, which the user can write.
 #
 # on/off/status need no password: they write or remove a flag file that the guard (guard.sh, run as root by launchd
 # every 60 s and on every change of the flag) applies within a second or two.
 set -u -o pipefail
+VERSION=0.1.0
+here="$(cd "$(dirname "$0")" && pwd)"
+case "$here" in */Cellar/simmer/*) via_brew=1 ;; *) via_brew=0 ;; esac
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 state="/Library/Application Support/simmer"
@@ -38,6 +46,12 @@ wait_for() {  # up to 15 s (launchd runs the guard at most once per 10 s) for Sl
 installed() { [ -f "$plist" ] && [ -x "$state/guard.sh" ]; }
 need_root() { [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 $1" >&2; exit 1; }; }
 pt() { date -r "$1" '+%a %H:%M %Z'; }
+# Empty when the installed guard matches this version's guard.sh (or there is none beside this command to compare).
+stale() {
+  installed || return 0
+  [ -f "$here/guard.sh" ] && ! cmp -s "$here/guard.sh" "$state/guard.sh" \
+    && echo "the installed guard is not this version's (installed $(cat "$state/version" 2>/dev/null || echo unknown), this is $VERSION): run sudo simmer install"
+}
 
 case "${1:-status}" in
   on)
@@ -80,7 +94,14 @@ case "${1:-status}" in
     installed && { b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-full}"; }
     echo "$b"; case "$b" in full) exit 0 ;; light) exit 1 ;; *) exit 2 ;; esac
     ;;
+  version)
+    echo "simmer $VERSION$([ "$via_brew" = 1 ] && echo " (Homebrew)")"
+    if ! installed; then echo "guard: not installed (sudo simmer install)"
+    elif [ -n "$(stale)" ]; then echo "guard: $(stale)"
+    else echo "guard: installed, $(cat "$state/version" 2>/dev/null || echo "version unknown")"; fi
+    ;;
   status)
+    s="$(stale)"; [ -n "$s" ] && echo "WARNING: $s"
     mode="$(sed -n 's/.* simmer=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"
     if [ -e "$flag" ]; then
       read -r exp q <"$flag"
@@ -106,11 +127,17 @@ case "${1:-status}" in
   install)
     need_root install
     [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || { echo "run it through sudo from your own account" >&2; exit 1; }
-    here="$(cd "$(dirname "$0")" && pwd)"
-    [ -f "$here/guard.sh" ] || { echo "run install from the repo checkout (where guard.sh is), not from $here" >&2; exit 1; }
+    [ -f "$here/guard.sh" ] || { echo "run install from the repo checkout or Homebrew's simmer (where guard.sh is), not from $here" >&2; exit 1; }
     install -d -o root -g wheel -m 755 "$state"
     install -o root -g wheel -m 755 "$here/guard.sh" "$state/guard.sh"
-    install -o root -g wheel -m 755 "$here/simmer" "$bin"
+    echo "$VERSION" >"$state/version"; chmod 644 "$state/version"
+    if [ "$via_brew" = 1 ]; then
+      # Homebrew puts simmer on PATH itself; drop a copy an earlier checkout install left, so only one is found.
+      [ -f "$bin" ] && /usr/bin/grep -q '^# simmer: ' "$bin" && rm -f "$bin"
+      cmd="${here%%/Cellar/*}/bin/simmer (Homebrew)"
+    else
+      install -o root -g wheel -m 755 "$here/simmer" "$bin"; cmd="$bin"
+    fi
     if [ ! -f "$state/config" ]; then
       printf 'USER=%s\nBATTERY_FLOOR=15\nQUIET_MINUTES=30\nARM_MINUTES=10\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
     fi
@@ -134,7 +161,7 @@ EOF
     touch "$log"; chmod 644 "$log"
     sudo -u "$SUDO_USER" mkdir -p "$flagdir"
     launchctl bootout system "$plist" 2>/dev/null
-    launchctl bootstrap system "$plist" && echo "installed: $bin, guard $label (config: $state/config); simmer is $([ -e "$flag" ] && echo on || echo off)"
+    launchctl bootstrap system "$plist" && echo "installed $VERSION: $cmd, guard $label (config: $state/config); simmer is $([ -e "$flag" ] && echo on || echo off)"
     ;;
   uninstall)
     need_root uninstall
@@ -145,7 +172,7 @@ EOF
     [ -f "$state/demoted" ] && for p in $(cat "$state/demoted"); do taskpolicy -B -p "$p" 2>/dev/null; done
     rm -f "$plist" "$bin"; rm -rf "$state"
     pmset -a disablesleep 0
-    echo "simmer removed; sleep back on (log kept at $log)"
+    echo "simmer removed; sleep back on (log kept at $log)$([ "$via_brew" = 1 ] && echo "; now: brew uninstall simmer")"
     ;;
-  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | status | budget | install | uninstall" >&2; exit 64 ;;
+  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | status | budget | version | install | uninstall" >&2; exit 64 ;;
 esac

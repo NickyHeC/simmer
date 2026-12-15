@@ -50,20 +50,32 @@ simmer keeps the work at a simmer instead: it **schedules** it.
 
 ## Install
 
+With Homebrew (once the tap is published):
+
 ```bash
-git clone <this repo> && cd simmer
+brew install nickyhec/simmer/simmer
+sudo simmer install
+```
+
+From a checkout:
+
+```bash
+git clone https://github.com/NickyHeC/simmer && cd simmer
 sudo ./simmer install
 ```
 
-This installs:
+The second step is needed either way. The guard runs as root, so `install` copies it into root-owned paths; it never
+runs from the checkout or from Homebrew's prefix, both of which your user can write. It installs:
 
-- `/usr/local/bin/simmer`;
+- `/usr/local/bin/simmer` (from a checkout only; Homebrew puts `simmer` on the PATH itself);
 - the root-owned guard `/Library/Application Support/simmer/guard.sh`, with its config `config` beside it
-  (`USER`, `BATTERY_FLOOR`, `QUIET_MINUTES`, `JOBS`);
+  (`USER`, `BATTERY_FLOOR`, `QUIET_MINUTES`, `ARM_MINUTES`, `JOBS`);
 - the LaunchDaemon `simmer.guard`, which runs the guard every 60 seconds and whenever the flag changes.
 
 The guard logs to `/Library/Logs/simmer.log`. To remove all of it and turn sleep back on, run
-`sudo simmer uninstall`. After editing `guard.sh`, run `install` again: the installed copy is the one that runs.
+`sudo simmer uninstall` (with Homebrew, before `brew uninstall simmer`). After an upgrade or an edit to `guard.sh`,
+run `sudo simmer install` again: the installed copy is the one that runs. `simmer version` and `simmer status` say
+when the installed guard does not match the command's.
 
 `simmer on [hours] [quiet-minutes]` writes a flag in `~/Library/Application Support/simmer/`. The guard reads only
 its digits.

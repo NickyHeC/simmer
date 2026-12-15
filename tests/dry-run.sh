@@ -15,7 +15,7 @@ bad() { fail=$((fail + 1)); echo "FAIL  $1"; echo "$2" | sed 's/^/      /'; }
 has()    { if echo "$out" | grep -qE "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
 hasnot() { if echo "$out" | grep -qE "$2"; then bad "$1" "$out"; else ok "$1"; fi; }
 look() { out="$(bash "$G" --dry-run --job-names lwtestjob --therm "" --flag on --battery 70 --source battery \
-                --transcripts 3 --idle-minutes 0 --lid open --pressure Nominal "$@" 2>&1)"; }
+                --transcripts 3 --idle-minutes 0 --lid open --pressure Nominal --auto off --recent 0 --sleep-disabled 0 "$@" 2>&1)"; }
 reset() { rm -rf "$state"; }
 
 # Dummy jobs: lwtestjob sleeps; lwtestjob-with-child runs a child named lwtestkid through system().
