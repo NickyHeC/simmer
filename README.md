@@ -102,3 +102,7 @@ bash tests/dry-run.sh
 
 Every guard path (trips, done, lid-closed priority, pause and resume order, the expiry) runs as a dry run against
 dummy jobs. Nothing on the Mac changes: actions print instead of running, and state stays in a scratch directory.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
