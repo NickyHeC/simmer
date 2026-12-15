@@ -48,7 +48,16 @@ simmer keeps the work at a simmer instead: it **schedules** it.
   - `none`: pressure is Heavy or worse, or the battery is at or under 25 %.
 
   An agent checks the budget before a build or a test run and sends the job to a cloud machine instead, or holds
-  it. Work on the road is slower, but the urgent things still get done.
+  it. Work on the road is slower, but the urgent things still get done. For example, in `CLAUDE.md` or `AGENTS.md`:
+
+  ```text
+  Before a build, a test suite or a VM run, run `simmer budget`.
+  - full: run it here, in a local smolvm machine if it needs isolation.
+  - light or none: if it is urgent, push the branch and run it on a smol cloud machine; otherwise wait for `full`.
+  ```
+
+  Any VM and any cloud work the same way. The example uses [smolvm](https://github.com/smol-machines/smolvm) and
+  [smol cloud](https://smolmachines.com) because that is the setup I use.
 
 `on`, `off`, `auto`, `quiet`, `status` and `budget` need no password, so an agent session steered from a phone can run them.
 
@@ -87,7 +96,11 @@ its digits.
 ## How "done" and "jobs" are measured
 
 - **Work moving:** `*.jsonl` files under `~/.claude/projects` or `~/.codex/sessions` written within the quiet
-  window, and any job process or `limactl shell` command running.
+  window, any job process, and any command into a VM running: `limactl shell`, or `run`, `machine run`, `machine
+  exec` or `machine shell` from `smolvm` or `smol`.
+- **VM:** an Apple Virtualization framework VM (Lima's default), QEMU, or a smolvm VM (its `_boot-vm` process,
+  started by `smolvm` or `smol`). A VM is lowered to background priority with the lid closed and never paused. A
+  VM on its own is not work, so an idle VM does not keep the Mac awake; a command running in it is.
 - **Build job:** a process named in `JOBS` whose parent is not one; its children belong to it.
 - **Thermal pressure:** `powermetrics --samplers thermal`, readable only as root, which is why the guard is a
   LaunchDaemon.

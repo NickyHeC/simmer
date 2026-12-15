@@ -133,8 +133,9 @@ for n in $job_names; do
   done
 done
 jobs="$(for p in $jobs; do echo "$(ps -o etime= -p "$p" | tr -d ' ' | secs) $p"; done | sort -rn | awk '{print $2}' | tr '\n' ' ')"
-shells="$(pgrep -u "$user" -f '^limactl shell' | tr '\n' ' ')"
-vms="$(pgrep -u "$user" -f 'com.apple.Virtualization.VirtualMachine|qemu-system' | tr '\n' ' ')"
+# A shell into a VM is work; a VM on its own is not (an idle VM would keep the Mac awake for ever).
+shells="$(pgrep -u "$user" -f '^limactl shell|smol[^ /]* (run|machine (run|exec|shell))( |$)' | tr '\n' ' ')"
+vms="$(pgrep -u "$user" -f 'com.apple.Virtualization.VirtualMachine|qemu-system|smol[^ /]* _boot-vm' | tr '\n' ' ')"
 [ -n "$o_jobs" ] && shells="" vms=""
 njobs=$(( $(echo $jobs | wc -w) + $(echo $shells | wc -w) ))
 tree() { local p="$1"; echo "$p"; for c in $(pgrep -P "$p"); do tree "$c"; done; }
