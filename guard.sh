@@ -8,7 +8,10 @@
 #   hot         at thermal pressure Heavy every build job but the oldest is paused (SIGSTOP on its process tree);
 #               once pressure is Moderate or lower one paused job resumes per look, oldest first. VMs are never paused.
 #   done        no agent transcript and no build job has moved for QUIET minutes, and no keyboard or trackpad input for
-#               as long: the work is finished, so simmer turns off and the Mac sleeps.
+#               as long: the work is finished, so simmer turns off and the Mac sleeps. QUIET is 10 by default; the user
+#               sets it with `simmer quiet N|never` (a user file, read as digits or the word never), a single run with
+#               `simmer on HOURS QUIET`, and root's config QUIET_MINUTES sits under both. never: no done-sleep, the
+#               Mac stays awake until a trip, the lid opens, `simmer off` or the run's expiry.
 #   budget      every look records the local budget for heavy work, full, light or none (`simmer budget`), so
 #               agents can send a job elsewhere instead of heating the Mac: none at thermal pressure Heavy or worse or on
 #               battery at or under 25 %; light with the lid closed, at Moderate, or on battery at or under 50 %.
@@ -32,16 +35,16 @@
 #   bash guard.sh --dry-run [--flag on|off] [--battery N] [--source battery|ac] [--lid open|closed]
 #        [--pressure Nominal|Moderate|Heavy|Trapping|Sleeping] [--transcripts N] [--idle-minutes N] [--therm TEXT]
 #        [--job-names "NAMES"]   (hermetic: only these job names, and no Lima shells or VMs, so other work is ignored)
-#        [--auto on|off] [--recent N] [--sleep-disabled 0|1] [--off-request]
+#        [--auto on|off] [--recent N] [--sleep-disabled 0|1] [--off-request] [--quiet-setting N|never]
 #   --flag expired tests the expiry path. tests/dry-run.sh runs every path with assertions.
 set -u -o pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 state="/Library/Application Support/simmer"
 log="/Library/Logs/simmer.log"
-conf() { [ -f "$state/config" ] && sed -n "s/^$1=//p" "$state/config" | head -1; }
+conf() { [ "${dry:-0}" = 1 ] && return; [ -f "$state/config" ] && sed -n "s/^$1=//p" "$state/config" | head -1; }
 
-dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs="" o_auto="" o_recent="" o_dis="" o_offreq=0
+dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs="" o_auto="" o_recent="" o_dis="" o_offreq=0 o_qset=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
@@ -58,6 +61,7 @@ while [ $# -gt 0 ]; do
     --recent) o_recent="$2"; shift ;;
     --sleep-disabled) o_dis="$2"; shift ;;
     --off-request) o_offreq=1 ;;
+    --quiet-setting) o_qset="$2"; shift ;;
     *) echo "unknown option: $1" >&2; exit 64 ;;
   esac
   shift
@@ -68,13 +72,17 @@ case "$user" in ''|*[!A-Za-z0-9._-]*) echo "simmer: no valid USER in $state/conf
 home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"; home="${home:-/Users/$user}"
 num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
 battery_floor="$(num "$(conf BATTERY_FLOOR)" 15)"
-quiet="$(num "$(conf QUIET_MINUTES)" 30)"
+quiet="$(num "$(conf QUIET_MINUTES)" 10)"
 heavy_looks=5
 job_names="$(conf JOBS)"; job_names="${job_names:-cargo rustc go xcodebuild swift-build make ninja}"
 case "$job_names" in *[!A-Za-z0-9._\ -]*) job_names="cargo rustc go xcodebuild" ;; esac
 arm_minutes="$(num "$(conf ARM_MINUTES)" 10)"
 userdir="$home/Library/Application Support/simmer"
 flag="$userdir/on" auto_flag="$userdir/auto" off_flag="$userdir/off"
+# The user's quiet setting: digits (minutes) or the word never; anything else is ignored.
+qset="$o_qset"; [ -z "$o_qset" ] && [ "$dry" = 0 ] && qset="$(head -c 16 "$userdir/quiet" 2>/dev/null | tr -cd 'a-z0-9')"
+never=0
+case "$qset" in never) never=1 ;; ''|*[!0-9]*) ;; *) [ "$qset" -gt 0 ] && quiet="$qset" ;; esac
 
 if [ "$dry" = 1 ]; then
   [ -n "$o_jobs" ] && job_names="$o_jobs"
@@ -89,7 +97,7 @@ act() { if [ "$dry" = 1 ]; then say "dry run, would: $*"; else "$@" >/dev/null 2
 if [ -n "$o_flag" ]; then want="$o_flag"; elif [ -e "$flag" ]; then want=on; else want=off; fi
 if [ "$want" = on ] && [ -z "$o_flag" ]; then
   read -r expiry q <<<"$(head -c 40 "$flag" 2>/dev/null | tr -cd '0-9 \n' | head -1)"
-  q="$(num "${q:-}" 0)"; [ "$q" -gt 0 ] && quiet="$q"
+  q="$(num "${q:-}" 0)"; [ "$q" -gt 0 ] && { quiet="$q"; never=0; }
   expiry="$(num "${expiry:-}" 0)"; [ "$expiry" -gt 0 ] && [ "$(date +%s)" -ge "$expiry" ] && want=expired
 fi
 batt="$(pmset -g batt)"
@@ -188,7 +196,7 @@ if [ "$active" = 1 ]; then
 fi
 
 npaused=$(awk '{print $1}' "$state/paused" | sort -u | wc -l | tr -d ' ')
-now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
+now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid quiet=$([ "$never" = 1 ] && echo never || echo "${quiet}m") transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
 echo "$(date '+%F %H:%M:%S %Z') $now_line" >"$state/last-check"
 
 # State files: paused holds "ROOT PID" per stopped process, demoted one pid per line.
@@ -213,7 +221,7 @@ if [ "$active" = 1 ]; then
   elif [ "$press" = Trapping ] || [ "$press" = Sleeping ]; then end_simmer "TRIP: thermal pressure $press"
   elif [ "$heavy" -ge "$heavy_looks" ]; then end_simmer "TRIP: thermal pressure Heavy for $heavy looks"
   elif echo "$therm" | /usr/bin/grep -qiE 'warning level|CPU_Speed_Limit = ([0-9]|[1-8][0-9])( |$)'; then end_simmer "TRIP: pmset therm: $therm"
-  elif [ "$transcripts" -eq 0 ] && [ "$njobs" -eq 0 ] && [ "$idle_min" -ge "$quiet" ]; then
+  elif [ "$never" = 0 ] && [ "$transcripts" -eq 0 ] && [ "$njobs" -eq 0 ] && [ "$idle_min" -ge "$quiet" ]; then
     end_simmer "DONE: no transcript or job moved and no input for ${quiet}m"
   fi
 

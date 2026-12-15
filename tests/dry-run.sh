@@ -53,6 +53,14 @@ echo "# done: sleep once all work has finished"
 reset; look --transcripts 0 --idle-minutes 40;       has "no transcript, no job, idle 40m: done and sleep" 'DONE: .*' ; has "  and it sleeps" 'would: pmset sleepnow'
 reset; look --transcripts 1 --idle-minutes 40;       hasnot "a transcript moved: not done" 'DONE'
 reset; look --transcripts 0 --idle-minutes 5;        hasnot "input 5 minutes ago: not done" 'DONE'
+reset; look --transcripts 0 --idle-minutes 10;       has "default quiet is 10 minutes: done at 10" 'DONE: .*for 10m'
+reset; look --transcripts 0 --idle-minutes 9;        hasnot "  not at 9" 'DONE'
+reset; look --transcripts 0 --idle-minutes 40 --quiet-setting 45; hasnot "quiet set to 45: not done at 40" 'DONE'
+reset; look --transcripts 0 --idle-minutes 45 --quiet-setting 45; has "  done at 45" 'DONE: .*for 45m'
+reset; look --transcripts 0 --idle-minutes 900 --quiet-setting never; hasnot "quiet never: no done-sleep, however long" 'DONE'; has "  and status says never" 'quiet=never'
+reset; look --transcripts 0 --idle-minutes 900 --quiet-setting never --battery 10; has "quiet never still trips on battery" 'TRIP: battery'
+reset; look --transcripts 0 --idle-minutes 900 --quiet-setting never --pressure Trapping; has "  and on heat" 'TRIP: thermal'
+reset; look --transcripts 0 --idle-minutes 900 --quiet-setting bogus; has "a bad setting is ignored: default 10" 'DONE: .*for 10m'
 
 echo "# auto: arm with work and the lid open, turn on when the lid closes"
 A0="--flag off --auto on"

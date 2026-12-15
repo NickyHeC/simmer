@@ -1,7 +1,7 @@
 # simmer
 
 Keep a MacBook's coding agents and builds running with the lid closed, cool enough to sit in a bag, and asleep
-again once the work is done.
+again once the work is done. Also doubles as your back warmer on a cold (code) day.
 
 ```bash
 simmer on             # close the lid; agents keep working
@@ -9,6 +9,7 @@ simmer status         # battery, heat, lid, jobs, the guard's last look
 simmer budget         # full, light or none: how much heavy work the Mac can take now
 simmer off
 simmer auto on        # optional: closing the lid with work running turns simmer on by itself
+simmer quiet 10       # sleep once work is quiet this many minutes (the default), or `never` to stay awake
 ```
 
 ## Why another one
@@ -24,8 +25,11 @@ simmer keeps the work at a simmer instead: it **schedules** it.
   means the efficiency cores and throttled I/O, so a fanless MacBook Air in a bag runs cooler from the start.
 - **Hot (thermal pressure Heavy):** the oldest build job keeps running and every newer one is paused (SIGSTOP on its
   whole process tree). As pressure drops, paused jobs resume one per minute, oldest first. VMs are never paused.
-- **Done:** once no agent transcript (Claude Code, Codex) and no build job has moved for 30 minutes, and nobody has
-  touched the keyboard, simmer turns itself off and the Mac sleeps.
+- **Done:** once no agent transcript (Claude Code, Codex) and no build job has moved for 10 minutes, and nobody has
+  touched the keyboard, simmer turns itself off and the Mac sleeps. The Mac travels with you, so if it sleeps
+  early, open the lid. Choose your own limit with `simmer quiet N`, or `simmer quiet never` to keep it awake until a
+  battery or heat limit, the lid opening, `simmer off`, or the run's end (`simmer on HOURS`, 12 by default).
+  `simmer quiet default` goes back to 10.
 - **Limits:** on battery at or under 15 %, thermal pressure Trapping or Sleeping (or Heavy for 5 minutes), or a
   `pmset -g therm` warning, it resumes everything it paused, turns sleep back on and sleeps the Mac. The flag also
   expires (12 hours by default).
@@ -46,7 +50,7 @@ simmer keeps the work at a simmer instead: it **schedules** it.
   An agent checks the budget before a build or a test run and sends the job to a cloud machine instead, or holds
   it. Work on the road is slower, but the urgent things still get done.
 
-`on`, `off`, `status` and `budget` need no password, so an agent session steered from a phone can run them.
+`on`, `off`, `auto`, `quiet`, `status` and `budget` need no password, so an agent session steered from a phone can run them.
 
 ## Install
 
@@ -98,6 +102,33 @@ from the ChatGPT mobile app) runs the agent on the Mac and writes the same files
 done-sleep and auto from sleeping a Mac you are still using. Both need the Mac awake and online, which is what
 simmer is for. Agents only follow the `simmer budget` routing if their own instructions say so: `CLAUDE.md` for
 Claude Code, `AGENTS.md` for Codex.
+
+## What keeps working with the lid closed
+
+With the lid closed the Mac stays awake, but the screen is locked and the display is off, and nobody is at the
+keyboard. Checked on an M4 MacBook Air (macOS 27.2) with the lid closed, on battery, 2026-12-14; "checked" means run
+then, "expected" means reasoned and not yet run.
+
+Keeps working:
+
+| Work | |
+|---|---|
+| Agent turns and shell commands in Claude Code sessions | checked |
+| Network, `git push`, the GitHub API with a token from the keychain | checked |
+| Compiling and builds, at background priority (slower; see the budget) | checked |
+| The Claude app's built-in browser: loading pages, reading them, screenshots | checked |
+| Steering sessions from a phone (Claude Code Remote Control, Codex from the ChatGPT app) | expected: the agent runs on the Mac and only needs it awake and online |
+| Claude Code's own permission prompts, answered from the phone | expected: Remote Control shows them |
+| VMs (Lima, smolvm) and cloud jobs | expected: VMs keep running at background priority; cloud jobs need only the network |
+
+Does not work:
+
+| Work | |
+|---|---|
+| Computer use (clicking and typing in desktop apps, screenshots of them) | the locked screen and sleeping display are checked; the agent would see only the lock screen |
+| Anything that waits on a person at the Mac: `sudo` or an admin password, Touch ID, keychain "Allow" dialogs, macOS privacy prompts, a password-manager sign-in | expected: nobody can answer it until the lid opens, so the turn waits |
+
+Not yet checked either way: Claude in Chrome (the user's own Chrome) and the iOS Simulator.
 
 ## Caveats
 

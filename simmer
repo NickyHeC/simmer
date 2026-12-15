@@ -2,7 +2,9 @@
 # simmer: keep a MacBook's agents and builds running with the lid closed, cool and on a leash.
 #
 #   simmer on [hours] [quiet-minutes]   lid close no longer sleeps the Mac; ends after hours (default 12), or once
-#                                        all work has been quiet for quiet-minutes (default 30)
+#                                        all work has been quiet for quiet-minutes (default: the quiet setting)
+#   simmer quiet [N|never|default]      the quiet setting: sleep once work is quiet N minutes (default 10), or never
+#                                        (stay awake until a trip, the lid opening, simmer off or the run's end)
 #   simmer off                          back to normal sleep (also ends an automatic run)
 #   simmer auto on|off                  on: with unfinished work, closing the lid turns simmer on by itself
 #   simmer status                       the check: simmer, sleep, battery, heat, lid, jobs, the guard's last look
@@ -46,6 +48,12 @@ wait_for() {  # up to 15 s (launchd runs the guard at most once per 10 s) for Sl
 installed() { [ -f "$plist" ] && [ -x "$state/guard.sh" ]; }
 need_root() { [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 $1" >&2; exit 1; }; }
 pt() { date -r "$1" '+%a %H:%M %Z'; }
+quiet_setting() {  # what the guard will use when a run gives none
+  local v; v="$(head -c 16 "$flagdir/quiet" 2>/dev/null | tr -cd 'a-z0-9')"
+  case "$v" in never) echo never; return ;; ''|*[!0-9]*) ;; *) [ "$v" -gt 0 ] && { echo "$v minutes"; return; } ;; esac
+  v="$(sed -n 's/^QUIET_MINUTES=\([0-9][0-9]*\)$/\1/p' "$state/config" 2>/dev/null | head -1)"
+  echo "${v:-10} minutes"
+}
 # Empty when the installed guard matches this version's guard.sh (or there is none beside this command to compare).
 stale() {
   installed || return 0
@@ -62,7 +70,9 @@ case "${1:-status}" in
     until=$(( $(date +%s) + hours * 3600 ))
     echo "$until $quiet" >"$flag"
     if wait_for 1; then
-      echo "simmer ON until $(pt "$until"), or once all work is quiet for ${quiet/#0/the default 30} minutes: the lid can close"
+      if [ "$quiet" != 0 ]; then q="$quiet minutes"; else q="$(quiet_setting)"; fi
+      if [ "$q" = never ]; then echo "simmer ON until $(pt "$until") (quiet setting: never sleep early): the lid can close"
+      else echo "simmer ON until $(pt "$until"), or once all work is quiet for $q: the lid can close"; fi
     else echo "flag written, but sleep is not disabled yet: see $log" >&2; exit 1; fi
     ;;
   off)
@@ -85,6 +95,16 @@ case "${1:-status}" in
       off) rm -f "$flagdir/auto"; echo "auto OFF: only 'simmer on' turns it on" ;;
       status) [ -e "$flagdir/auto" ] && echo "auto: on" || echo "auto: off" ;;
       *) echo "usage: simmer auto on|off" >&2; exit 64 ;;
+    esac
+    ;;
+  quiet)
+    case "${2:-show}" in
+      show) echo "quiet: $(quiet_setting)  (simmer quiet N|never|default)" ;;
+      never) mkdir -p "$flagdir"; echo never >"$flagdir/quiet"
+             echo "quiet: never. With the lid closed the Mac stays awake until a trip (battery or heat), the lid opens, simmer off, or the run ends" ;;
+      default) rm -f "$flagdir/quiet"; echo "quiet: back to the default, $(quiet_setting)" ;;
+      *[!0-9]*|0*) echo "usage: simmer quiet N (minutes, 1 or more) | never | default" >&2; exit 64 ;;
+      *) mkdir -p "$flagdir"; echo "$2" >"$flagdir/quiet"; echo "quiet: $2 minutes. Once work is quiet that long with the lid closed, the Mac sleeps" ;;
     esac
     ;;
   budget)
@@ -114,6 +134,7 @@ case "${1:-status}" in
       esac
     fi
     echo "auto: $([ -e "$flagdir/auto" ] && echo on || echo off)  (simmer auto on|off)"
+    echo "quiet: $(quiet_setting)  (simmer quiet N|never|default)"
     echo "sleep disabled: $(sleep_disabled | grep . || echo 0)  (1 = a closed lid keeps the Mac awake)"
     pmset -g batt | sed -n '2s/^ *-InternalBattery-0 ([^)]*)[[:space:]]*/battery: /p' | sed 's/ present: true//'
     echo "power source: $(pmset -g batt | sed -n "1s/.*'\(.*\)'.*/\1/p")"
@@ -139,7 +160,11 @@ case "${1:-status}" in
       install -o root -g wheel -m 755 "$here/simmer" "$bin"; cmd="$bin"
     fi
     if [ ! -f "$state/config" ]; then
-      printf 'USER=%s\nBATTERY_FLOOR=15\nQUIET_MINUTES=30\nARM_MINUTES=10\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
+      printf 'USER=%s\nBATTERY_FLOOR=15\nARM_MINUTES=10\nJOBS=cargo rustc go xcodebuild swift-build make ninja\n' "$SUDO_USER" >"$state/config"
+    elif /usr/bin/grep -qx 'QUIET_MINUTES=30' "$state/config"; then
+      # 30 was the default written by 0.1.0 before the default became 10; a user's own choice now lives in `simmer quiet`.
+      sed -i '' '/^QUIET_MINUTES=30$/d' "$state/config"
+      echo "config: dropped the old default QUIET_MINUTES=30; the quiet default is now 10 (simmer quiet N|never to choose)"
     fi
     chown root:wheel "$state/config"; chmod 644 "$state/config"
     cat >"$plist" <<EOF
@@ -174,5 +199,5 @@ EOF
     pmset -a disablesleep 0
     echo "simmer removed; sleep back on (log kept at $log)$([ "$via_brew" = 1 ] && echo "; now: brew uninstall simmer")"
     ;;
-  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | status | budget | version | install | uninstall" >&2; exit 64 ;;
+  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | quiet N|never|default | status | budget | version | install | uninstall" >&2; exit 64 ;;
 esac
