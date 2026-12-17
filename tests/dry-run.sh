@@ -15,7 +15,8 @@ bad() { fail=$((fail + 1)); echo "FAIL  $1"; echo "$2" | sed 's/^/      /'; }
 has()    { if echo "$out" | grep -qE "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
 hasnot() { if echo "$out" | grep -qE "$2"; then bad "$1" "$out"; else ok "$1"; fi; }
 look() { out="$(bash "$G" --dry-run --job-names lwtestjob --therm "" --flag on --battery 70 --source battery \
-                --transcripts 3 --idle-minutes 0 --lid open --pressure Nominal --auto off --recent 0 --sleep-disabled 0 "$@" 2>&1)"; }
+                --transcripts 3 --idle-minutes 0 --lid open --pressure Nominal --memory normal --auto off --recent 0 \
+                --sleep-disabled 0 "$@" 2>&1)"; }
 reset() { rm -rf "$state"; }
 
 # Dummy jobs: lwtestjob sleeps; lwtestjob-with-child runs a child named lwtestkid through system().
@@ -48,6 +49,9 @@ reset; look --battery 45;                            has "battery 45%: budget li
 reset; look --battery 20;                            has "battery 20%: budget none" 'budget=none'
 reset; look --pressure Heavy --battery 80;           has "Heavy: budget none" 'budget=none'
 reset; look --flag off --lid closed --pressure Heavy; has "simmer off: budget full" 'budget=full'
+reset; look --memory warn --battery 80 --source ac;  has "memory warn: budget light" 'budget=light'; has "  and status says memory=warn" 'memory=warn'
+reset; look --memory critical --battery 80 --source ac; has "memory critical: budget none" 'budget=none'; hasnot "  and no trip" 'TRIP'
+reset; look --memory unknown --battery 80 --source ac; has "memory unknown: budget full" 'budget=full'
 
 echo "# done: sleep once all work has finished"
 reset; look --transcripts 0 --idle-minutes 40;       has "no transcript, no job, idle 40m: done and sleep" 'DONE: .*' ; has "  and it sleeps" 'would: pmset sleepnow'
@@ -115,6 +119,14 @@ look --pressure Moderate;                            hasnot "Moderate: nothing l
 reset
 look --pressure Heavy; look --battery 12;            has "trip with jobs paused: resumes them first" "would: kill -CONT $C\$"; has "  then sleeps" 'pmset sleepnow'
 reset; look --pressure Heavy; look --flag off;       has "simmer off with jobs paused: resumes them" "would: kill -CONT $B\$"
+
+echo "# scheduler: memory critical, the same rule as Heavy"
+reset; look --memory critical
+hasnot "critical: oldest job A keeps running" "kill -STOP $A\$"
+has "critical: job B paused" "would: kill -STOP $B\$"; has "critical: job C paused" "would: kill -STOP $C\$"
+look --memory warn;                                  hasnot "warn: nothing resumes yet" 'resuming'
+look --memory normal;                                has "normal: B resumes first" "resuming job $B"; hasnot "  and C waits" "kill -CONT $C\$"
+look --memory unknown;                               has "unknown memory does not hold a resume: then C" "resuming job $C"
 
 reset; look --pressure Heavy --lid closed; look --lid open
 has "paused jobs, lid opens: resumed" "would: kill -CONT $C\$"; has "  priority restored" "would: taskpolicy -B -p $A\$"; has "  simmer off" 'lid opened'

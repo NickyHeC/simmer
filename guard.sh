@@ -5,16 +5,18 @@
 # Mac, and it schedules the heavy work so a closed MacBook in a bag stays cool:
 #   lid closed  build jobs and VM processes run at background priority (`taskpolicy -b`: efficiency cores, throttled
 #               I/O); back to normal when the lid opens.
-#   hot         at thermal pressure Heavy every build job but the oldest is paused (SIGSTOP on its process tree);
-#               once pressure is Moderate or lower one paused job resumes per look, oldest first. VMs are never paused.
+#   hot         at thermal pressure Heavy or memory pressure critical every build job but the oldest is paused
+#               (SIGSTOP on its process tree); once heat is Moderate or lower and memory is normal one paused job
+#               resumes per look, oldest first. VMs are never paused.
 #   done        no agent transcript and no build job has moved for QUIET minutes, and no keyboard or trackpad input for
 #               as long: the work is finished, so simmer turns off and the Mac sleeps. QUIET is 10 by default; the user
 #               sets it with `simmer quiet N|never` (a user file, read as digits or the word never), a single run with
 #               `simmer on HOURS QUIET`, and root's config QUIET_MINUTES sits under both. never: no done-sleep, the
 #               Mac stays awake until a trip, the lid opens, `simmer off` or the run's expiry.
 #   budget      every look records the local budget for heavy work, full, light or none (`simmer budget`), so
-#               agents can send a job elsewhere instead of heating the Mac: none at thermal pressure Heavy or worse or on
-#               battery at or under 25 %; light with the lid closed, at Moderate, or on battery at or under 50 %.
+#               agents can send a job elsewhere instead of heating the Mac: none at thermal pressure Heavy or worse, at
+#               memory pressure critical, or on battery at or under 25 %; light with the lid closed, at Moderate, at
+#               memory pressure warn, or on battery at or under 50 %.
 #   trip        on battery at or under BATTERY_FLOOR %; thermal pressure Trapping or Sleeping, or Heavy for 5 looks in a
 #               row; a `pmset -g therm` warning level or a CPU speed limit under 90. simmer turns off, the Mac sleeps.
 #   lid opens   simmer turns off by itself (a closed-to-open change): paused jobs resume, priority is restored, work
@@ -33,7 +35,8 @@
 #
 # Test as any user, changing nothing (state goes to a scratch dir, every action is printed instead of run):
 #   bash guard.sh --dry-run [--flag on|off] [--battery N] [--source battery|ac] [--lid open|closed]
-#        [--pressure Nominal|Moderate|Heavy|Trapping|Sleeping] [--transcripts N] [--idle-minutes N] [--therm TEXT]
+#        [--pressure Nominal|Moderate|Heavy|Trapping|Sleeping] [--memory normal|warn|critical]
+#        [--transcripts N] [--idle-minutes N] [--therm TEXT]
 #        [--job-names "NAMES"]   (hermetic: only these job names, and no Lima shells or VMs, so other work is ignored)
 #        [--auto on|off] [--recent N] [--sleep-disabled 0|1] [--off-request] [--quiet-setting N|never]
 #   --flag expired tests the expiry path. tests/dry-run.sh runs every path with assertions.
@@ -44,7 +47,7 @@ state="/Library/Application Support/simmer"
 log="/Library/Logs/simmer.log"
 conf() { [ "${dry:-0}" = 1 ] && return; [ -f "$state/config" ] && sed -n "s/^$1=//p" "$state/config" | head -1; }
 
-dry=0 o_flag="" o_batt="" o_src="" o_press="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs="" o_auto="" o_recent="" o_dis="" o_offreq=0 o_qset=""
+dry=0 o_flag="" o_batt="" o_src="" o_press="" o_mem="" o_lid="" o_tr="" o_idle="" o_therm="-" o_jobs="" o_auto="" o_recent="" o_dis="" o_offreq=0 o_qset=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
@@ -52,6 +55,7 @@ while [ $# -gt 0 ]; do
     --battery) o_batt="$2"; shift ;;
     --source) o_src="$2"; shift ;;
     --pressure) o_press="$2"; shift ;;
+    --memory) o_mem="$2"; shift ;;
     --lid) o_lid="$2"; shift ;;
     --transcripts) o_tr="$2"; shift ;;
     --idle-minutes) o_idle="$2"; shift ;;
@@ -111,6 +115,9 @@ elif [ "$(id -u)" = 0 ]; then
   press="$(powermetrics --samplers thermal -n 1 -i 200 2>/dev/null | sed -n 's/.*pressure level: *\([A-Za-z]*\).*/\1/p' | head -1)"
 fi
 press="${press:-unknown}"
+# Memory pressure as the kernel reports it to every user: 1 normal, 2 warn, 4 critical.
+case "${o_mem:-$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)}" in
+  1|normal) mem=normal ;; 2|warn) mem=warn ;; 4|critical) mem=critical ;; *) mem=unknown ;; esac
 if [ -n "$o_lid" ]; then lid="$o_lid"
 else lid="$(ioreg -r -k AppleClamshellState -d 1 | sed -n 's/.*"AppleClamshellState" = \([A-Za-z]*\).*/\1/p' | head -1)"
   case "$lid" in Yes) lid=closed ;; No) lid=open ;; *) lid=unknown ;; esac
@@ -191,14 +198,15 @@ active=0; case "$mode" in on|auto) active=1 ;; esac
 # Local budget for heavy work, for agents deciding where a job runs (`simmer budget`): full, light or none.
 budget=full
 if [ "$active" = 1 ]; then
-  if [ "$press" = Heavy ] || [ "$press" = Trapping ] || [ "$press" = Sleeping ] \
+  if [ "$press" = Heavy ] || [ "$press" = Trapping ] || [ "$press" = Sleeping ] || [ "$mem" = critical ] \
      || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 25 ]; }; then budget=none
-  elif [ "$lid" = closed ] || [ "$press" = Moderate ] || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 50 ]; }; then budget=light
+  elif [ "$lid" = closed ] || [ "$press" = Moderate ] || [ "$mem" = warn ] \
+     || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 50 ]; }; then budget=light
   fi
 fi
 
 npaused=$(awk '{print $1}' "$state/paused" | sort -u | wc -l | tr -d ' ')
-now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} lid=$lid quiet=$([ "$never" = 1 ] && echo never || echo "${quiet}m") transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
+now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} memory=$mem lid=$lid quiet=$([ "$never" = 1 ] && echo never || echo "${quiet}m") transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
 echo "$(date '+%F %H:%M:%S %Z') $now_line" >"$state/last-check"
 
 # State files: paused holds "ROOT PID" per stopped process, demoted one pid per line.
@@ -241,17 +249,20 @@ if [ "$active" = 1 ]; then
     : >"$state/demoted"
   fi
 
-  if [ "$press" = Heavy ]; then
+  # One pause rule, two causes: a paused job stops making heat and stops allocating. Memory never trips simmer off as
+  # heat does: a Mac short of memory is slow, not in danger.
+  case "$press:$mem" in Heavy:*) hold="hot (Heavy)" ;; *:critical) hold="memory critical" ;; *) hold="" ;; esac
+  if [ -n "$hold" ]; then
     first=1
     for j in $jobs; do
       [ "$first" = 1 ] && { first=0; continue; }
       awk -v r="$j" '$1 == r {f=1} END {exit !f}' "$state/paused" && continue
-      say "hot (Heavy): pausing job $j ($(ps -o comm= -p "$j" | sed 's#.*/##')) until it cools; the oldest keeps running"
+      say "$hold: pausing job $j ($(ps -o comm= -p "$j" | sed 's#.*/##')) until it clears; the oldest keeps running"
       for p in $(tree "$j"); do act kill -STOP "$p"; echo "$j $p" >>"$state/paused"; done
     done
-  elif [ "$press" != unknown ] && [ -s "$state/paused" ]; then
+  elif [ "$press" != unknown ] && [ "$mem" != warn ] && [ -s "$state/paused" ]; then
     j="$(awk 'NR == 1 {print $1}' "$state/paused")"
-    say "cooled ($press): resuming job $j"
+    say "cleared (thermal $press, memory $mem): resuming job $j"
     for p in $(awk -v r="$j" '$1 == r {print $2}' "$state/paused") $(tree "$j"); do act kill -CONT "$p"; done
     awk -v r="$j" '$1 != r' "$state/paused" >"$state/paused.new"; mv "$state/paused.new" "$state/paused"
   fi

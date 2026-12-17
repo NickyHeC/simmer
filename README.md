@@ -5,7 +5,7 @@ again once the work is done. Also doubles as your back warmer on a cold (code) d
 
 ```bash
 simmer on             # close the lid; agents keep working
-simmer status         # battery, heat, lid, jobs, the guard's last look
+simmer status         # battery, heat, memory, lid, jobs, the guard's last look
 simmer budget         # full, light or none: how much heavy work the Mac can take now
 simmer off
 simmer auto on        # optional: closing the lid with work running turns simmer on by itself
@@ -23,8 +23,10 @@ simmer keeps the work at a simmer instead: it **schedules** it.
 
 - **Lid closed:** build jobs and VM processes run at background priority (`taskpolicy -b`). On Apple Silicon that
   means the efficiency cores and throttled I/O, so a fanless MacBook Air in a bag runs cooler from the start.
-- **Hot (thermal pressure Heavy):** the oldest build job keeps running and every newer one is paused (SIGSTOP on its
-  whole process tree). As pressure drops, paused jobs resume one per minute, oldest first. VMs are never paused.
+- **Hot (thermal pressure Heavy) or short of memory (memory pressure critical):** the oldest build job keeps running
+  and every newer one is paused (SIGSTOP on its whole process tree). Once heat is below Heavy and memory is back to
+  normal, paused jobs resume one per minute, oldest first. VMs are never paused. Memory never turns simmer off: a
+  paused job stops allocating, and a Mac short of memory is slow, not in danger.
 - **Done:** once no agent transcript (Claude Code, Codex) and no build job has moved for 10 minutes, and nobody has
   touched the keyboard, simmer turns itself off and the Mac sleeps. The Mac travels with you, so if it sleeps
   early, open the lid. Choose your own limit with `simmer quiet N`, or `simmer quiet never` to keep it awake until a
@@ -44,8 +46,9 @@ simmer keeps the work at a simmer instead: it **schedules** it.
 - **Budget for agents:** `simmer budget` prints how much heavy work the Mac can take right now, with exit codes 0,
   1 and 2:
   - `full`: run it here. Always the answer while simmer is off.
-  - `light`: the lid is closed, pressure is Moderate, or the battery is at or under 50 %.
-  - `none`: pressure is Heavy or worse, or the battery is at or under 25 %.
+  - `light`: the lid is closed, thermal pressure is Moderate, memory pressure is warn, or the battery is at or
+    under 50 %.
+  - `none`: thermal pressure is Heavy or worse, memory pressure is critical, or the battery is at or under 25 %.
 
   An agent checks the budget before a build or a test run and sends the job to a cloud machine instead, or holds
   it. Work on the road is slower, but the urgent things still get done. For example, in `CLAUDE.md` or `AGENTS.md`:
@@ -104,6 +107,8 @@ its digits.
 - **Build job:** a process named in `JOBS` whose parent is not one; its children belong to it.
 - **Thermal pressure:** `powermetrics --samplers thermal`, readable only as root, which is why the guard is a
   LaunchDaemon.
+- **Memory pressure:** `sysctl kern.memorystatus_vm_pressure_level`, the level the kernel sends to apps in its
+  memory pressure notifications (1 normal, 2 warn, 4 critical). Any user can read it.
 - **Lid state:** `AppleClamshellState`. **Idle:** `HIDIdleTime`.
 
 ## Codex and phone remote control
@@ -156,8 +161,9 @@ Not yet checked either way: Claude in Chrome (the user's own Chrome) and the iOS
 bash tests/dry-run.sh
 ```
 
-Every guard path (trips, done, lid-closed priority, pause and resume order, the expiry) runs as a dry run against
-dummy jobs. Nothing on the Mac changes: actions print instead of running, and state stays in a scratch directory.
+Every guard path (trips, done, the budget, lid-closed priority, pause and resume order for heat and memory, the
+expiry) runs as a dry run against dummy jobs. Nothing on the Mac changes: actions print instead of running, and
+state stays in a scratch directory.
 
 ## License
 
