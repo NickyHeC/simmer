@@ -122,7 +122,8 @@ recent="${o_recent:-$( { find "$home/.claude/projects" -name '*.jsonl' -mmin "-$
 transcripts="${o_tr:-$( { find "$home/.claude/projects" -name '*.jsonl' -mmin "-$quiet"; find "$home/.codex/sessions" -name '*.jsonl' -mmin "-$quiet"; } 2>/dev/null | wc -l | tr -d ' ')}"
 idle_min="${o_idle:-$(( $(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}') / 60 ))}"
 
-# Build jobs: each job-named process whose parent is not job-named is one job, oldest first.
+# Build jobs: each job-named process whose parent is not job-named is one job, oldest first. ps rounds the age, so
+# jobs started a second apart can tie; the lower pid goes first.
 is_job() { case " $job_names " in *" $1 "*) return 0 ;; esac; return 1; }
 secs() { awk -F'[-:]' '{n=NF; s=$n+60*$(n-1); if (n>2) s+=3600*$(n-2); if (n>3) s+=86400*$(n-3); print s}'; }
 jobs=""
@@ -132,7 +133,7 @@ for n in $job_names; do
     is_job "$(ps -o comm= -p "${pp:-1}" 2>/dev/null | sed 's#.*/##')" || jobs="$jobs $p"
   done
 done
-jobs="$(for p in $jobs; do echo "$(ps -o etime= -p "$p" | tr -d ' ' | secs) $p"; done | sort -rn | awk '{print $2}' | tr '\n' ' ')"
+jobs="$(for p in $jobs; do echo "$(ps -o etime= -p "$p" | tr -d ' ' | secs) $p"; done | sort -k1,1rn -k2,2n | awk '{print $2}' | tr '\n' ' ')"
 # A shell into a VM is work; a VM on its own is not (an idle VM would keep the Mac awake for ever).
 shells="$(pgrep -u "$user" -f '^limactl shell|smol[^ /]* (run|machine (run|exec|shell))( |$)' | tr '\n' ' ')"
 vms="$(pgrep -u "$user" -f 'com.apple.Virtualization.VirtualMachine|qemu-system|smol[^ /]* _boot-vm' | tr '\n' ' ')"
