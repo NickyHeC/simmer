@@ -50,6 +50,8 @@ simmer keeps the work at a simmer instead: it **schedules** it.
     under 50 %.
   - `none`: thermal pressure is Heavy or worse, memory pressure is critical, or the battery is at or under 25 %.
 
+  `simmer budget --why` adds the first reason, for example `light: memory warn` or `none: thermal Heavy`.
+
   An agent checks the budget before a build or a test run and sends the job to a cloud machine instead, or holds
   it. Work on the road is slower, but the urgent things still get done. For example, in `CLAUDE.md` or `AGENTS.md`:
 

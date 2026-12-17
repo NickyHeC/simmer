@@ -8,7 +8,8 @@
 #   simmer off                          back to normal sleep (also ends an automatic run)
 #   simmer auto on|off                  on: with unfinished work, closing the lid turns simmer on by itself
 #   simmer status                       the check: simmer, sleep, battery, heat, lid, jobs, the guard's last look
-#   simmer budget                       one word for agents: full, light or none local room for heavy work
+#   simmer budget [--why]               one word for agents: full, light or none local room for heavy work; --why
+#                                        adds the reason (light: memory warn)
 #   simmer version                      this version, and whether the installed guard matches it
 #   sudo ./simmer install               once, and after each upgrade: the root guard and its LaunchDaemon (from a
 #                                        checkout it also puts this command in /usr/local/bin; Homebrew has its own)
@@ -110,9 +111,11 @@ case "${1:-status}" in
   budget)
     # One word for agents choosing where a heavy job runs: full (run it here), light (only light work here; heavy
     # work elsewhere or one at a time), none (no heavy work here). Exit 0, 1, 2. Off or not installed: full.
-    b=full
-    installed && { b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-full}"; }
-    echo "$b"; case "$b" in full) exit 0 ;; light) exit 1 ;; *) exit 2 ;; esac
+    b=full why=""
+    installed && { b="$(sed -n 's/.* budget=\([a-z]*\) .*/\1/p' "$state/last-check" 2>/dev/null)"; b="${b:-full}"
+                   why="$(sed -n 's/.* budget_why="\([^"]*\)".*/\1/p' "$state/last-check" 2>/dev/null)"; }
+    if [ "${2:-}" = --why ]; then echo "$b${why:+: $why}"; else echo "$b"; fi
+    case "$b" in full) exit 0 ;; light) exit 1 ;; *) exit 2 ;; esac
     ;;
   version)
     echo "simmer $VERSION$([ "$via_brew" = 1 ] && echo " (Homebrew)")"
@@ -199,5 +202,5 @@ EOF
     pmset -a disablesleep 0
     echo "simmer removed; sleep back on (log kept at $log)$([ "$via_brew" = 1 ] && echo "; now: brew uninstall simmer")"
     ;;
-  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | quiet N|never|default | status | budget | version | install | uninstall" >&2; exit 64 ;;
+  *) echo "usage: simmer on [hours] [quiet-minutes] | off | auto on|off | quiet N|never|default | status | budget [--why] | version | install | uninstall" >&2; exit 64 ;;
 esac
