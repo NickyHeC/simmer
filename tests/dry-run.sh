@@ -14,6 +14,7 @@ ok()  { pass=$((pass + 1)); echo "ok    $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL  $1"; echo "$2" | sed 's/^/      /'; }
 has()    { if echo "$out" | grep -qE "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
 hasnot() { if echo "$out" | grep -qE "$2"; then bad "$1" "$out"; else ok "$1"; fi; }
+is()     { if [ "$out" = "$2" ]; then ok "$1"; else bad "$1" "$out"; fi; }
 look() { out="$(bash "$G" --dry-run --job-names lwtestjob --therm "" --flag on --battery 70 --source battery \
                 --transcripts 3 --idle-minutes 0 --lid open --pressure Nominal --memory normal --auto off --recent 0 \
                 --sleep-disabled 0 "$@" 2>&1)"; }
@@ -52,6 +53,17 @@ reset; look --flag off --lid closed --pressure Heavy; has "simmer off: budget fu
 reset; look --memory warn --battery 80 --source ac;  has "memory warn: budget light" 'budget=light'; has "  and status says memory=warn" 'memory=warn'
 reset; look --memory critical --battery 80 --source ac; has "memory critical: budget none" 'budget=none'; hasnot "  and no trip" 'TRIP'
 reset; look --memory unknown --battery 80 --source ac; has "memory unknown: budget full" 'budget=full'
+
+echo "# simmer budget reads the guard's last look: one word and its exit code; --why adds the reason"
+# The real command, its two root paths pointed at this dry run's scratch state.
+sed -e "s#/Library/Application Support/simmer#$state#" -e "s#/Library/LaunchDaemons#$work#" simmer >"$work/simmer"
+budget() { touch "$work/simmer.guard.plist" "$state/guard.sh"; chmod +x "$state/guard.sh"
+           out="$(bash "$work/simmer" budget "$@")"; out="$out, exit $?"; }
+reset; look --memory warn; budget;                   is "memory warn: plain budget is the one word" 'light, exit 1'
+budget --why;                                        is "  --why gives the reason" 'light: memory warn, exit 1'
+reset; look --pressure Heavy --memory critical; budget --why; is "Heavy and memory critical: none, the first reason" 'none: thermal Heavy, exit 2'
+reset; look --pressure Moderate --memory critical --lid closed; budget --why; is "  a worse reason replaces a lighter one" 'none: memory critical, exit 2'
+reset; look --battery 80 --source ac; budget --why;  is "nothing limits it: full, no reason" 'full, exit 0'
 
 echo "# done: sleep once all work has finished"
 reset; look --transcripts 0 --idle-minutes 40;       has "no transcript, no job, idle 40m: done and sleep" 'DONE: .*' ; has "  and it sleeps" 'would: pmset sleepnow'

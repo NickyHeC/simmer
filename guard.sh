@@ -195,18 +195,21 @@ elif [ "$auto" = on ] && [ ! -f "$state/tripped" ]; then
 fi
 active=0; case "$mode" in on|auto) active=1 ;; esac
 
-# Local budget for heavy work, for agents deciding where a job runs (`simmer budget`): full, light or none.
-budget=full
+# Local budget for heavy work, for agents deciding where a job runs (`simmer budget`): full, light or none, and the
+# first reason for it (`simmer budget --why`). cap only ever lowers the budget.
+budget=full why=""
+cap() { case "$budget:$1" in full:*|light:none) budget="$1" why="$2" ;; esac; }
 if [ "$active" = 1 ]; then
-  if [ "$press" = Heavy ] || [ "$press" = Trapping ] || [ "$press" = Sleeping ] || [ "$mem" = critical ] \
-     || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 25 ]; }; then budget=none
-  elif [ "$lid" = closed ] || [ "$press" = Moderate ] || [ "$mem" = warn ] \
-     || { [ "$src" = battery ] && [ -n "$pct" ] && [ "$pct" -le 50 ]; }; then budget=light
+  case "$press" in Heavy|Trapping|Sleeping) cap none "thermal $press" ;; Moderate) cap light "thermal Moderate" ;; esac
+  case "$mem" in critical) cap none "memory critical" ;; warn) cap light "memory warn" ;; esac
+  if [ "$src" = battery ] && [ -n "$pct" ]; then
+    if [ "$pct" -le 25 ]; then cap none "battery ${pct}%"; elif [ "$pct" -le 50 ]; then cap light "battery ${pct}%"; fi
   fi
+  [ "$lid" = closed ] && cap light "lid closed"
 fi
 
 npaused=$(awk '{print $1}' "$state/paused" | sort -u | wc -l | tr -d ' ')
-now_line="simmer=$mode auto=$auto budget=$budget sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} memory=$mem lid=$lid quiet=$([ "$never" = 1 ] && echo never || echo "${quiet}m") transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
+now_line="simmer=$mode auto=$auto budget=$budget${why:+ budget_why=\"$why\"} sleep_disabled=$disabled battery=${pct}% on $src thermal_pressure=$press${therm:+ pmset_therm=\"$therm\"} memory=$mem lid=$lid quiet=$([ "$never" = 1 ] && echo never || echo "${quiet}m") transcripts_${quiet}m=$transcripts jobs=$njobs recent_${arm_minutes}m=$recent paused=$npaused idle=${idle_min}m"
 echo "$(date '+%F %H:%M:%S %Z') $now_line" >"$state/last-check"
 
 # State files: paused holds "ROOT PID" per stopped process, demoted one pid per line.
